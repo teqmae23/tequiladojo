@@ -2822,6 +2822,85 @@ exports.drinkOnlineTreat = functions
     return { ok: true, orderIds: orderIds };
   });
 
+// 過去のオンライン奢り（ソーダ割り）の注文を、通常注文と同じ「ソーダ割り（銘柄×30ml）1杯」の1行に変換する（オーナー専用）。
+// 旧形式: 奢り者・受取人それぞれ「テキーラ30ml」＋「ソーダ割り（ソーダ代）」の2行。
+// 変換: テキーラ行を cocktail 行（金額 = テキーラ分 + ソーダ代）に書き換え、ソーダ代行を削除。来場金額の合計は変わらない。
+// data.dryRun=true なら変更せず対象一覧だけ返す。
+exports.migrateOnlineTreatSoda = functions
+  .https.onCall(async (data, context) => {
+    if (!context.auth || context.auth.token.role !== 'owner') {
+      throw new functions.https.HttpsError('permission-denied', 'オーナー権限が必要です');
+    }
+    const dryRun = !!(data && data.dryRun);
+    let cocktailId = 'SODA', cocktailName = 'ソーダ割り';
+    try {
+      const cq = await db.collection('cocktailMaster').where('name', '==', 'ソーダ割り').limit(1).get();
+      if (!cq.empty) { cocktailId = cq.docs[0].id; cocktailName = cq.docs[0].data().name || cocktailName; }
+    } catch (e) { /* ignore */ }
+    const tsnap = await db.collection('onlineTreats').where('soda', '==', true).get();
+    const results = [];
+    for (const td of tsnap.docs) {
+      const t = td.data() || {};
+      const osnap = await db.collection('orders').where('treatId', '==', td.id).get();
+      const ords = osnap.docs.map((d) => ({ id: d.id, ref: d.ref, d: d.data() || {} }));
+      const sodaLines = ords.filter((o) => o.d.productCode === 'SODA' && o.d.productType === 'misc');
+      if (!sodaLines.length) continue; // 変換済み or 新形式
+      let baseMasterId = null;
+      try {
+        const bd = await db.collection('bottleData').doc(String(t.baseBottleId || t.baseProductCode || '')).get();
+        if (bd.exists) baseMasterId = bd.data().bottleId || null;
+      } catch (e) { /* ignore */ }
+      const changes = [];
+      // 奢り者側・受取人側それぞれで「テキーラ行＋ソーダ代行」を1行にまとめる
+      ['payer', 'recipient'].forEach((side) => {
+        const mine = ords.filter((o) => side === 'payer' ? !!o.d.isOnlineTreatPayer : !!o.d.isOnlineTreat);
+        const teq = mine.find((o) => o.d.productType === 'tequila');
+        const soda = mine.find((o) => o.d.productCode === 'SODA' && o.d.productType === 'misc');
+        if (!teq || !soda) return;
+        const ml = Number(teq.d.qty) || Number(t.ml) || 30;
+        const teqAmt = Math.round((Number(teq.d.unitPrice) || 0) * ml / 10);
+        const sodaAmt = (Number(soda.d.unitPrice) || 0) * (Number(soda.d.qty) || 1);
+        const baseName = teq.d.productName || t.baseName || '';
+        const upd = {
+          productCode: cocktailId, productName: cocktailName + '（' + baseName + '×' + ml + 'ml）', productType: 'cocktail',
+          qty: 1, unit: '杯', unitPrice: teqAmt + sodaAmt,
+          baseProductCode: teq.d.baseProductCode || teq.d.productCode || t.baseProductCode || null,
+          baseBottleId: baseMasterId, baseProductType: 'tequila', baseSpiritMl: ml,
+          migratedFromSodaSplit: true,
+        };
+        changes.push({ side, keepId: teq.id, deleteId: soda.id, before: { teq: teq.d, soda: soda.d }, upd, ref: teq.ref, sodaRef: soda.ref, baseUnitPrice10ml: Number(teq.d.unitPrice) || 0 });
+      });
+      if (!changes.length) continue;
+      results.push({
+        treatId: td.id, from: t.fromMemberName || t.fromMemberId || '', to: t.toMemberName || t.toMemberId || '',
+        orderDate: t.orderDate || '', lines: changes.map((c) => ({ side: c.side, keepId: c.keepId, deleteId: c.deleteId, newName: c.upd.productName, newPrice: c.upd.unitPrice })),
+      });
+      if (dryRun) continue;
+      const batch = db.batch();
+      changes.forEach((c) => {
+        batch.update(c.ref, c.upd);
+        batch.delete(c.sodaRef);
+        if (c.side === 'payer') {
+          batch.set(db.collection('cocktailOrders').doc(c.keepId), {
+            orderId: c.keepId, cocktailId, baseProductCode: c.upd.baseProductCode, baseBottleId: baseMasterId,
+            baseUnitPrice10ml: c.baseUnitPrice10ml, totalAmount: c.upd.unitPrice,
+          });
+        }
+      });
+      // 奢りドキュメントの orderIds から削除したソーダ代行を外す
+      if (Array.isArray(t.orderIds)) {
+        const del = changes.map((c) => c.deleteId);
+        batch.update(td.ref, { orderIds: t.orderIds.filter((id) => del.indexOf(id) < 0), sodaMigratedAt: admin.firestore.FieldValue.serverTimestamp() });
+      }
+      await batch.commit();
+      for (const c of changes) {
+        await writeServerJournal('update', 'orders', c.keepId, c.before.teq, Object.assign({}, c.before.teq, c.upd), 'migrateOnlineTreatSoda');
+        await writeServerJournal('delete', 'orders', c.deleteId, c.before.soda, null, 'migrateOnlineTreatSoda');
+      }
+    }
+    return { ok: true, dryRun, count: results.length, results };
+  });
+
 // 奢りのキャンセル（承認前のみ）。会員本人 or スタッフ。paid の場合は Stripe 返金。
 exports.cancelOnlineTreat = functions
   .runWith({ secrets: ['STRIPE_SECRET_KEY'] })
