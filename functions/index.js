@@ -1975,7 +1975,8 @@ exports.onlinePayments = functions
         const md = ss.metadata || {};
         const pi = ss.payment_intent && typeof ss.payment_intent === 'object' ? ss.payment_intent : null;
         const ch = pi && pi.latest_charge && typeof pi.latest_charge === 'object' ? pi.latest_charge : null;
-        const card = (ch && ch.payment_method_details && ch.payment_method_details.card) || {};
+        const pmd = (ch && ch.payment_method_details) || {};
+        const card = pmd.card || {};
         const row = {
           id: ss.id, created: ss.created || null, amount: ss.amount_total || 0,
           type: md.type || 'other', memberId: md.memberId || ss.client_reference_id || null,
@@ -1984,6 +1985,8 @@ exports.onlinePayments = functions
           paymentIntentId: pi ? pi.id : (typeof ss.payment_intent === 'string' ? ss.payment_intent : null),
           refunded: ch ? (ch.amount_refunded || 0) : 0,
           cardBrand: card.brand || null, cardLast4: card.last4 || null,
+          // カード以外（Link・PayPay 等）や Apple Pay / Google Pay（ウォレット）も種別が分かるように
+          pmType: pmd.type || null, wallet: (card.wallet && card.wallet.type) || null,
           receiptUrl: ch ? (ch.receipt_url || null) : null,
           title: '',
         };
