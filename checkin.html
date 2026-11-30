@@ -513,6 +513,11 @@ select.fs{appearance:none;background-image:url("data:image/svg+xml,%3Csvg xmlns=
         <div id="co-collect-note" style="font-size:12px;color:var(--ink);margin-top:8px;font-weight:600"></div>
       </div>
     </div>
+    <div id="co-time-row" style="display:none;padding:8px 16px;background:#fff4e5;border-top:1px solid #f0c27a;font-size:13px;color:#8a5a10;align-items:center;gap:8px;flex-wrap:wrap">
+      <span>⏰ 過去の来場の会計時刻</span>
+      <input id="co-time" placeholder="22:30" maxlength="5" style="width:80px;padding:5px 8px;border:1px solid #d9b77a;border-radius:6px;font-size:14px;text-align:center">
+      <span style="font-size:11px;color:var(--ink3)">（日付をまたぐ場合は 25:30 のように24時以降。退場も同時に行う場合は同じ時刻）</span>
+    </div>
     <div class="modal-foot" style="flex-wrap:wrap;gap:8px">
       <button class="btn bs" style="flex:1;min-width:80px" id="m-checkout-cancel">キャンセル</button>
       <label style="display:flex;align-items:center;gap:6px;font-size:13px;color:var(--ink2);cursor:pointer;white-space:nowrap">
@@ -577,6 +582,25 @@ function todayStr6(){
 }
 function fmtHHMM(t){ if(!t||!/[0-9]{4}/.test(t.slice(0,4))) return t||''; return AuthRole.formatBusinessTime(t)||t.slice(0,2)+':'+t.slice(2,4); }
 function fmtDate6(d){ if(!d||d.length<6) return d||''; return '20'+d.slice(0,2)+'/'+d.slice(2,4)+'/'+d.slice(4,6); }
+// 閉店中に残っている過去の来場か（会計・退場の時刻を指定させる対象）
+function isStaleVisit(v){ return !currentSession && !!v; }
+// その来場日のセッションの閉店時刻（HHMMSS）。無ければ null
+function staleCloseTime(v){
+  var d=v&&(v.visitDate||v.id.slice(0,6));
+  var ses=(cache.sessions||[]).filter(function(s){ return (s.date||s.openDate)===d && s.closeTime; }).sort(function(a,b){ return String(b.closeTime).localeCompare(String(a.closeTime)); })[0];
+  return ses?String(ses.closeTime):null;
+}
+// 時刻を聞く（HH:MM、24時以降も可）。キャンセルなら null、不正なら再入力
+function askTime(label, defHHMM){
+  var def=defHHMM?(defHHMM.slice(0,2)+':'+defHHMM.slice(2,4)):'';
+  while(true){
+    var t=prompt(label+'（HH:MM。日付をまたぐ場合は 25:30 のように24時以降で入力）',def);
+    if(t==null) return null;
+    var m=String(t).trim().replace('：',':').match(/^(\d{1,2}):?(\d{2})$/);
+    if(m && +m[2]<60 && +m[1]<=36) return pad(+m[1],2)+m[2];
+    alert('時刻の形式が正しくありません（例: 22:30）');
+  }
+}
 
 function toast(msg,type){
   var el=document.createElement('div');
@@ -1067,8 +1091,16 @@ function renderVisitorList(){
   el.querySelectorAll('[data-checkout-time]').forEach(function(btn){
     btn.addEventListener('click',function(){
       var vk=btn.dataset.checkoutTime;
-      if(!confirm('退場処理しますか？')) return;
-      var time=nowHHMM();
+      var time;
+      var _vs=cache.visits.find(function(x){return x.id===vk;})||cache.allVisits.find(function(x){return x.id===vk;});
+      if(isStaleVisit(_vs)){
+        // 閉店中に残っている過去の来場は退場時刻を指定（既定はその日の閉店時刻）
+        time=askTime(fmtDate6(_vs.visitDate||vk.slice(0,6))+' の退場時刻', (staleCloseTime(_vs)||'').slice(0,4)||(_vs.checkoutPayTime||'').slice(0,4));
+        if(time==null) return;
+      } else {
+        if(!confirm('退場処理しますか？')) return;
+        time=nowHHMM();
+      }
       var _v0=cache.visits.find(function(x){return x.id===vk;})||cache.allVisits.find(function(x){return x.id===vk;});
       var _coBefore={checkoutTime:(_v0&&_v0.checkoutTime)||null};
       db.collection('visits').doc(vk).update({checkoutTime:time}).then(function(){
@@ -2383,6 +2415,16 @@ function openBulkCheckout(directKeys){
   g('warikan-diff').style.color='var(--teal)';
   g('m-checkout-save').disabled=true;
   var alsoChk=g('co-also-checkout'); if(alsoChk) alsoChk.checked=false;
+  // 閉店中に残っている過去の来場は会計時刻を指定できるようにする（既定はその日の閉店時刻）
+  (function(){
+    var row=g('co-time-row'); if(!row) return;
+    var v0=cache.visits.find(function(x){ return x.id===bulkCheckoutVisitKeys[0]; });
+    if(isStaleVisit(v0)){
+      var ct=(staleCloseTime(v0)||'').slice(0,4);
+      g('co-time').value=ct?(ct.slice(0,2)+':'+ct.slice(2,4)):'';
+      row.style.display='flex';
+    } else { row.style.display='none'; g('co-time').value=''; }
+  })();
   openM('m-checkout');
   resetCardTerminal(); toggleCardSection();
 
@@ -2744,6 +2786,13 @@ function doCheckoutSave(){
   }
   var receipt=gv('co-receipt')||'0';
   var now=nowHHMMSS();
+  // 過去の来場（閉店中）は指定した会計時刻を使う
+  var _row=g('co-time-row');
+  if(_row && _row.style.display!=='none'){
+    var _m=String(gv('co-time')).replace('：',':').match(/^(\d{1,2}):?(\d{2})$/);
+    if(!_m || +_m[2]>=60 || +_m[1]>36){ toast('会計時刻を HH:MM で入力してください（例: 22:30）','err'); if(btn) btn.disabled=false; return; }
+    now=pad(+_m[1],2)+_m[2]+'00';
+  }
   var alsoCheckout=g('co-also-checkout')&&g('co-also-checkout').checked;
 
   var fbBatch=db.batch();
