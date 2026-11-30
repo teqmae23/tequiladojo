@@ -224,6 +224,8 @@ AuthRole.requireOwner(auth,function(user){
   g("login-screen").style.display="none";g("app").style.display="block";g("temail").textContent=user.email;
   loadMembers();
   loadPlans();
+  // 営業データから来場を指定して開いた場合（?visit=来店ID）は、全期間でその決済を強調表示
+  if(focusVisit){ var fr=g("f-range"); if(fr) fr.value="all"; }
   load();
 },function(){ g("login-screen").style.display="flex";g("app").style.display="none"; });
 g("lbtn").addEventListener("click",function(){
@@ -338,6 +340,20 @@ async function enrichBrands(rows){
   } finally { _enriching=false; }
 }
 
+// 紐づく来場の会計額 = 来場の金額の合計。支払額（決済額）がこれを上回るときだけ「ツケ清算」の対象
+var visitAmt={};
+async function loadVisitBills(){
+  var keys={}; allRows.forEach(function(r){ (r.visitKeys||[]).forEach(function(k){ if(visitAmt[k]===undefined) keys[k]=true; }); });
+  var ks=Object.keys(keys);
+  for(var i=0;i<ks.length;i+=30){
+    try{
+      var sn=await db.collection("visits").where(firebase.firestore.FieldPath.documentId(),"in",ks.slice(i,i+30)).get();
+      sn.forEach(function(d){ visitAmt[d.id]=Number(d.data().amount)||0; });
+    }catch(e){}
+  }
+}
+function billOf(r){ var vk=r.visitKeys||[]; if(!vk.length) return null; var s=0; for(var i=0;i<vk.length;i++){ if(visitAmt[vk[i]]===undefined) return null; s+=visitAmt[vk[i]]; } return s; }
+var focusVisit=(new URLSearchParams(location.search)).get("visit")||"";
 function load(){ var k=gv("f-kind"); if(k==="sub") loadSub(); else if(k==="online") loadOnline(); else loadStore(); }
 // オンライン決済（サイトからの単発カード決済: オンライン奢り・セミナー等）は Stripe から都度取得
 async function loadOnline(){
@@ -373,7 +389,10 @@ function renderOnline(){
   g("rows").innerHTML=rows.map(function(r){
     var who=r.memberId?memberName(r.memberId):(r.customerName||r.customerEmail||"不明");
     var st=r.refunded?("<span class='badge' style='background:#f3d9d4;color:#8c2818'>返金 ¥"+Number(r.refunded).toLocaleString()+"</span>"):"<span class='badge b-ok'>支払済</span>";
-    var card=r.cardBrand?(esc(String(r.cardBrand).toUpperCase())+(r.cardLast4?" ****"+esc(r.cardLast4):"")):"<span class='dim'>—</span>";
+    var PMT={link:'Link（Stripeの保存決済）',paypay:'PayPay',konbini:'コンビニ',customer_balance:'銀行振込',amazon_pay:'Amazon Pay'};
+    var WAL={apple_pay:'Apple Pay',google_pay:'Google Pay',link:'Link'};
+    var card=r.cardBrand?(esc(String(r.cardBrand).toUpperCase())+(r.cardLast4?" ****"+esc(r.cardLast4):"")+(r.wallet?" <span class='dim'>（"+esc(WAL[r.wallet]||r.wallet)+"）</span>":""))
+      :(r.pmType?esc(PMT[r.pmType]||r.pmType):"<span class='dim'>—</span>");
     return "<tr>"
       +"<td class='mono'>"+esc(fmtUnix(r.created))+"</td>"
       +"<td>"+(ONLINE_TYPE[r.type]||ONLINE_TYPE.other)+"</td>"
@@ -400,6 +419,7 @@ async function loadStore(){
     q=q.limit(500);
     var snap=await q.get();
     allRows=snap.docs.map(function(d){ return Object.assign({id:d.id}, d.data()); });
+    await loadVisitBills(); // 紐づく来場の会計額（ツケ清算ボタンの要否判定用）
     render();
   }catch(e){
     g("rows").innerHTML="<tr><td colspan='9' class='ec'>読込失敗: "+esc(e.message)+"</td></tr>";
@@ -494,7 +514,8 @@ function renderStore(){
     // 失敗・中止は、非表示から再表示した行（または既に紐づいている行）で手動紐づけ可。
     var canLink=(r.status==="succeeded") || (canHide(r) && !r.hidden && (r.unhiddenAt||hasVk));
     var linkBtn="<button class='btn bs sm' data-link='"+esc(r.id)+"'>"+(hasVk?"✏️編集":"🔗紐づけ")+"</button>";
-    if(r.status==="succeeded") linkBtn+=" <button class='btn bs sm' data-tabsettle='"+esc(r.id)+"' title='この決済にツケの清算分が含まれていた場合に記録'>🧾ツケ清算</button>"
+    var _bill=billOf(r), _hasDiff=(_bill!=null && (Number(r.amount)||0)>_bill);
+    if(r.status==="succeeded" && (_hasDiff || (r.breakdown&&r.breakdown.tabSettle))) linkBtn+=" <button class='btn bs sm' data-tabsettle='"+esc(r.id)+"' title='この決済にツケの清算分が含まれていた場合に記録'>🧾ツケ清算</button>"
       +(r.breakdown&&r.breakdown.tabSettle?" <span class='dim' style='font-size:11px'>（うちツケ清算 ¥"+Number(r.breakdown.tabSettle).toLocaleString()+"）</span>":"");
     var vks=hasVk?("<span class='mono'>"+r.visitKeys.map(esc).join(", ")+"</span> "+linkBtn)
            :(canLink?linkBtn:"<span class='dim'>—</span>");
@@ -510,7 +531,8 @@ function renderStore(){
     note+=hideBtn;
     if(r.hidden) note="<span class='badge' style='background:#ececec;color:#777'>非表示</span> "+note;
     var selCell="<td>"+(canHide(r)&&!r.hidden?"<input type='checkbox' class='row-sel' data-sel='"+esc(r.id)+"'>":"")+"</td>";
-    return "<tr class='"+(r.status==="failed"?"r-ng":"")+"'"+(r.hidden?" style='opacity:.6'":"")+">"+selCell+
+    var _focus=focusVisit&&(r.visitKeys||[]).indexOf(focusVisit)>=0;
+    return "<tr class='"+(r.status==="failed"?"r-ng":"")+(_focus?" focus-row":"")+"'"+(r.hidden?" style='opacity:.6'":(_focus?" style='background:#fff3c4;outline:2px solid #e0a800'":""))+">"+selCell+
       "<td class='mono'>"+esc(fmtTs(r.createdAt))+"</td>"+
       "<td>"+statusBadge(r.status)+"</td>"+
       "<td>"+sourceBadge(r.source)+"</td>"+
@@ -522,6 +544,7 @@ function renderStore(){
     "</tr>";
   }).join("");
 
+  if(focusVisit){ setTimeout(function(){ var fr=document.querySelector(".focus-row"); if(fr) fr.scrollIntoView({block:"center"}); },50); }
   // 未取得のカードブランドを Stripe から取得（保存キャッシュ）。表示中の行のみ。
   enrichBrands(rows.slice());
 }
