@@ -4069,6 +4069,39 @@ async function treeKbPurchase(){
   });
 }
 
+// ── ツケの清算情報（営業ツリー表示用） ──
+var _treeTabInfo={settles:[],visit:{}};
+var PAY_METHOD_LABEL={'0':'現金','1':'PayPay','2':'カード','3':'PayPal','5':'ツケ','6':'デポジット','9':'その他'};
+function _tabMethodLabel(r){ return r.methodLabel||PAY_METHOD_LABEL[String(r.method)]||'支払方法不明'; }
+async function loadTreeTabInfo(yymmdd, visits){
+  var info={settles:[],visit:{}};
+  var ss=await db.collection('tabData').where('date','==',yymmdd).get();
+  ss.docs.forEach(function(d){ var r=d.data(); if(r.kind==='settle') info.settles.push(Object.assign({id:d.id},r)); });
+  // この日のツケ来場（payment=5）の会員ごとに、ツケ履歴を古い順に「付けた分」と「清算」を突き合わせる（先入れ先出し）
+  var tabVisits=visits.filter(function(v){ return String(v.payment)==='5' && v.memberId; });
+  var mids={}; tabVisits.forEach(function(v){ mids[v.memberId]=true; });
+  for(var mid in mids){
+    var hs=await db.collection('tabData').where('memberId','==',mid).get();
+    var rows=hs.docs.map(function(d){return d.data();}).sort(function(a,b){ return (String(a.date||'')+String(a.time||'')).localeCompare(String(b.date||'')+String(b.time||'')); });
+    var adds=rows.filter(function(r){return r.kind==='add'||(r.kind!=='settle'&&Number(r.amount)>0);}).map(function(r){ return {date:r.date,amount:Number(r.amount)||0,left:Number(r.amount)||0,settledBy:[]}; });
+    var settles=rows.filter(function(r){return r.kind==='settle'||Number(r.amount)<0;});
+    settles.forEach(function(st){
+      var rest=Math.abs(Number(st.amount)||0);
+      for(var i=0;i<adds.length&&rest>0;i++){
+        if(adds[i].left<=0) continue;
+        var use=Math.min(adds[i].left,rest); adds[i].left-=use; rest-=use;
+        adds[i].settledBy.push({date:st.date,method:_tabMethodLabel(st)});
+      }
+    });
+    tabVisits.filter(function(v){return v.memberId===mid;}).forEach(function(v){
+      var vd=v.visitDate||v.id.slice(0,6);
+      var a=adds.find(function(x){ return x.date===vd && !x._used; }); if(a) a._used=true;
+      info.visit[v.id]=a?{settled:a.left<=0,partial:a.left>0&&a.settledBy.length>0,by:a.settledBy,left:a.left}:{unknown:true};
+    });
+  }
+  _treeTabInfo=info;
+}
+function fmtMD(d6){ return d6&&d6.length>=6?(parseInt(d6.slice(2,4),10)+'/'+parseInt(d6.slice(4,6),10)):''; }
 async function loadTree(){
   var v=document.getElementById('tree-date-input').value;
   if(!v){toast('日付を選択してください','err');return;}
@@ -4110,6 +4143,8 @@ async function loadTree(){
       if(!orders.find(function(o){return o.id===d.id;}))
         orders.push(Object.assign({id:d.id},d.data()));
     });
+    // ツケ: この日の清算（tabData kind=settle）と、この日のツケ来場の清算状況を読み込む
+    try{ await loadTreeTabInfo(yymmdd, visits); }catch(e){ _treeTabInfo={settles:[],visit:{}}; }
     _treeSessions=sessions;
     _treeCurrentVisits=visits;
     _treeCurrentOrders=orders;
@@ -4216,6 +4251,11 @@ function renderTree(yymmdd,sessions,visits,orders,cont){
   var totalOrders=visibleOrders.filter(function(o){return o.served!==0;}).length;
   var totalAmt=visibleVisits.reduce(function(s,v){return s+(v.amount||0);},0);
   var totalCardAmt=visibleVisits.reduce(function(s,v){return (String(v.payment)==='2')?s+(v.amount||0):s;},0);
+  // この日に受け取ったツケ清算（カード分はカード合計に含め、内訳を表示）
+  var _settles=(_treeTabInfo&&_treeTabInfo.settles)||[];
+  var tabSettleCard=_settles.filter(function(r){return String(r.method)==='2';}).reduce(function(s,r){return s+Math.abs(Number(r.amount)||0);},0);
+  var totalCardBill=totalCardAmt;
+  totalCardAmt+=tabSettleCard;
 
   // 以後は visible なものだけ使う
   visits=visibleVisits; orders=visibleOrders;
@@ -4231,7 +4271,9 @@ function renderTree(yymmdd,sessions,visits,orders,cont){
     +(function(){ var n=visits.filter(isTreatVisit).length; return n?' &nbsp;🎁オンライン奢り: <strong>'+n+'</strong>':''; })()
     +' &nbsp;注文: <strong>'+totalOrders+'</strong>'
     +' &nbsp;売上合計: <strong>¥'+totalAmt.toLocaleString()+'</strong>'
-    +' &nbsp;<span style="color:var(--gold-d)">💳カード: <strong>¥'+totalCardAmt.toLocaleString()+'</strong></span>'+hiddenNote+'</div>'
+    +' &nbsp;<span style="color:var(--gold-d)">💳カード: <strong>¥'+totalCardAmt.toLocaleString()+'</strong>'+(tabSettleCard?'（会計 ¥'+totalCardBill.toLocaleString()+' ＋ ツケ清算 ¥'+tabSettleCard.toLocaleString()+'）':'')+'</span>'+hiddenNote
+    +(_settles.length?'<div style="font-size:12px;color:#7a4a00;margin-top:4px">🧾 ツケ清算: '+_settles.map(function(r){ return escHtml(treeMemName(r.memberId)||r.memberId||'')+' ¥'+Math.abs(Number(r.amount)||0).toLocaleString()+'（'+escHtml(_tabMethodLabel(r))+'）'; }).join('　')+'</div>':'')
+    +'</div>'
     +'<div style="display:flex;gap:6px">'
     +'<button class="btn bs sm" onclick="batchHideVisits(\''+yymmdd+'\')" title="この日の来場データを全件 hidden:true にする" style="font-size:10px">⚠ 異常来場を非表示</button>'
     +'<button class="btn bs sm" onclick="exportTreeCSV(\''+yymmdd+'\')" title="セッション・来場・注文をCSVでダウンロード">CSVバックアップ</button>'
@@ -4357,6 +4399,16 @@ function renderTree(yymmdd,sessions,visits,orders,cont){
           visDet.push(amtDisp);
         } else if(vis.isStaff){
           visDet.push('¥0'); // スタッフは金額未設定でも0円と明示
+        }
+        // ツケの来場には清算状況を表示
+        if(String(vis.payment)==='5'){
+          var _ti=(_treeTabInfo&&_treeTabInfo.visit[vis.id])||{unknown:true};
+          var _tb;
+          if(_ti.settled) _tb='ツケ → '+_ti.by.map(function(b){return fmtMD(b.date)+' '+b.method;}).filter(function(x,i,a){return a.indexOf(x)===i;}).join('・')+'で清算済';
+          else if(_ti.partial) _tb='ツケ（一部清算・残 ¥'+Number(_ti.left).toLocaleString()+'）';
+          else if(_ti.unknown) _tb='ツケ（履歴なし）';
+          else _tb='ツケ（未清算）';
+          visDet.push('<span style="font-size:11px;padding:1px 6px;border-radius:4px;'+(_ti.settled?'background:#e3f3e8;color:#1a6640':'background:#fdecd6;color:#8a5a10')+'">'+escHtml(_tb)+'</span>');
         }
         var visId='tree-vis-'+vis.id;
         var isStaffVis=!!vis.isStaff;
