@@ -449,7 +449,7 @@ select.fs{appearance:none;background-image:url("data:image/svg+xml,%3Csvg xmlns=
       <div class="frow" style="margin-bottom:10px;margin-top:10px">
         <div class="fg" style="margin-bottom:0">
           <label class="fl">会計方法</label>
-          <select class="fs" id="co-payment" onchange="toggleCardSection()">
+          <select class="fs" id="co-payment" onchange="toggleCardSection();recalcDepTab()">
             <option value="0">0: 現金</option>
             <option value="2">2: カード</option>
             <option value="1">1: PayPay</option>
@@ -2711,11 +2711,14 @@ function recalcDepTab(){
     if(!tabMode) bd.push('本会計 '+_yen(grand)+(depPay>0?' − デポ '+_yen(depPay):''));
     if(depAdd>0) bd.push('＋ 追加入金 '+_yen(depAdd));
     if(tabSettle>0) bd.push('＋ ツケ清算 '+_yen(tabSettle));
-    var line='現金等で受取: '+_yen(collectNow)+(bd.length?'（'+bd.join(' ')+'）':'');
+    var _pm=gv('co-payment');
+    var line=(_pm==='2'?'カードで受取: ':'現金等で受取: ')+_yen(collectNow)+(bd.length?'（'+bd.join(' ')+'）':'');
     if(tabMode) line+='　／　ツケ計上: '+_yen(grand);
     note.style.color='var(--ink)'; note.textContent=line;
   }
   _depTabOk=ok; refreshSaveButton();
+  // カード会計なら、ツケ清算・追加入金を含めた金額を端末送信額に反映（決済前のみ）
+  if(gv('co-payment')==='2' && !_cardResult && g('ct-amount')) g('ct-amount').value=cardCollectAmount();
 }
 function _gatherDepTab(){
   var sec=g('dep-tab-section');
@@ -2749,11 +2752,15 @@ function applyPayerDepTab(payerMid, grand, depPay, depAdd, tabMode, tabSettle){
       var newTab=tab+(tabMode?grand:0)-tabSettle;
       tx.update(ref,{depositBalance:newDep,tabBalance:newTab});
       var runDep=dep;
-      if(depAdd>0){ runDep+=depAdd; tx.set(db.collection('depositData').doc(),{memberId:payerMid,date:d,time:t,amount:depAdd,balanceAfter:runDep,kind:'add',source:'checkout',note:'会計時入金',staffUid:uid,createdAt:FV.serverTimestamp()}); }
+      // 清算・入金をどの支払方法で受け取ったか（カードなら端末決済の記録とも紐づける）
+      var _pmv=gv('co-payment')||'0';
+      var _payRec={method:_pmv, methodLabel:({'0':'現金','1':'PayPay','2':'カード','3':'PayPal','5':'ツケ','6':'デポジット','9':'その他'})[_pmv]||_pmv};
+      if(_pmv==='2'){ _payRec.terminalPaymentDocId=_ctDocId||null; _payRec.paymentIntentId=(_cardResult&&_cardResult.paymentIntentId)||null; }
+      if(depAdd>0){ runDep+=depAdd; tx.set(db.collection('depositData').doc(),Object.assign({memberId:payerMid,date:d,time:t,amount:depAdd,balanceAfter:runDep,kind:'add',source:'checkout',note:'会計時入金',staffUid:uid,createdAt:FV.serverTimestamp()},_payRec)); }
       if(depPay>0){ runDep-=depPay; tx.set(db.collection('depositData').doc(),{memberId:payerMid,date:d,time:t,amount:-depPay,balanceAfter:runDep,kind:'pay',source:'checkout',note:'会計支払',staffUid:uid,createdAt:FV.serverTimestamp()}); }
       var runTab=tab;
       if(tabMode){ runTab+=grand; tx.set(db.collection('tabData').doc(),{memberId:payerMid,date:d,time:t,amount:grand,balanceAfter:runTab,kind:'add',source:'checkout',note:'ツケ払い',staffUid:uid,createdAt:FV.serverTimestamp()}); }
-      if(tabSettle>0){ runTab-=tabSettle; tx.set(db.collection('tabData').doc(),{memberId:payerMid,date:d,time:t,amount:-tabSettle,balanceAfter:runTab,kind:'settle',source:'checkout',note:'ツケ清算',staffUid:uid,createdAt:FV.serverTimestamp()}); }
+      if(tabSettle>0){ runTab-=tabSettle; tx.set(db.collection('tabData').doc(),Object.assign({memberId:payerMid,date:d,time:t,amount:-tabSettle,balanceAfter:runTab,kind:'settle',source:'checkout',note:'ツケ清算（'+_payRec.methodLabel+'）',staffUid:uid,createdAt:FV.serverTimestamp()},_payRec)); }
       return {newDep:newDep,newTab:newTab};
     });
   });
@@ -2935,13 +2942,19 @@ function doCheckoutSave(){
 //   4) status=='canceled' を受けたら処理を中断
 var _ctUnsub=null, _ctDocId=null, _cardResult=null, _ctTimeout=null;
 function _clearCtTimeout(){ if(_ctTimeout){ clearTimeout(_ctTimeout); _ctTimeout=null; } }
+// カードで受け取る金額 = 本会計（デポジット支払分を除く。ツケ払いなら0）＋ デポジット追加入金 ＋ ツケ清算
+function cardCollectAmount(){
+  var grand=_grandNow();
+  var dt=_gatherDepTab();
+  if(!dt.used) return grand;
+  return (dt.tabMode?0:(grand-dt.depPay))+dt.depAdd+dt.tabSettle;
+}
 function toggleCardSection(){
   var sec=g('card-terminal-section'); if(!sec) return;
   if(gv('co-payment')==='2'){
     sec.style.display='block';
     if(!_cardResult){
-      var amt=parseInt(String(g('co-grand-total').textContent).replace(/[^0-9]/g,''))||0;
-      g('ct-amount').value=amt;
+      g('ct-amount').value=cardCollectAmount(); // ツケ清算・デポジット追加入金もまとめてカード決済に送る
     }
   }else{
     sec.style.display='none';
@@ -2989,6 +3002,8 @@ async function startTerminalPayment(){
       source:'checkout',
       description:'テキーラ道場 お会計',
       visitKeys:bulkCheckoutVisitKeys||[],
+      // 内訳（本会計／ツケ清算／デポジット追加入金）。ツケ清算をカードで受けた記録の根拠になる
+      breakdown:(function(){ var dt=_gatherDepTab(); var gr=_grandNow(); return dt.used?{bill:(dt.tabMode?0:gr-dt.depPay),tabSettle:dt.tabSettle||0,depositAdd:dt.depAdd||0,depositPay:dt.depPay||0}:{bill:gr,tabSettle:0,depositAdd:0,depositPay:0}; })(),
       requestedByUid:user?user.uid:null,
       paymentIntentId:null, errorMessage:null,
       createdAt:firebase.firestore.FieldValue.serverTimestamp(),
