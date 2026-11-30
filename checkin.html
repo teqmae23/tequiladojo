@@ -943,6 +943,31 @@ document.addEventListener('click', function(e){
     .catch(function(err){ toast('返金記録に失敗: '+(err.message||''),'err'); });
 });
 
+// 閉店中に残っている過去の来場（未退場）をまとめて退場済みにする。退場時刻はその日の閉店時刻（無ければ 23:59:59）。
+async function closeStaleVisits(){
+  if(currentSession){ toast('開店中は実行できません','err'); return; }
+  var stale=cache.visits.filter(function(v){ return !v.checkoutTime && !v.isStaff && !v.virtual; });
+  if(!stale.length){ toast('対象の来場はありません','inf'); return; }
+  var unpaid=stale.filter(function(v){ return !v.checkoutPayTime; }).length;
+  if(!confirm('退場処理されていない過去の来場 '+stale.length+'名を退場済みにします。'
+    +(unpaid?('\nうち '+unpaid+'名は未会計のままです（会計方法・金額は変更しません）。'):'')
+    +'\n\nよろしいですか？')) return;
+  try{
+    var batch=db.batch(), jl=[];
+    stale.forEach(function(v){
+      var d=v.visitDate||v.id.slice(0,6);
+      var ses=(cache.sessions||[]).filter(function(s){ return (s.date||s.openDate)===d && s.closeTime; }).sort(function(a,b){ return String(b.closeTime).localeCompare(String(a.closeTime)); })[0];
+      var ct=ses?String(ses.closeTime):'235959';
+      var upd={checkoutTime:ct, autoClosedStale:true};
+      batch.update(db.collection('visits').doc(v.id),upd);
+      jl.push({id:v.id,before:{checkoutTime:null},after:upd});
+    });
+    await batch.commit();
+    jl.forEach(function(j){ try{ writeJournal('update','visits',j.id,j.before,j.after); }catch(e){} });
+    toast(stale.length+'名を退場済みにしました','ok');
+    loadAll();
+  }catch(e){ toast('処理に失敗しました: '+e.message,'err'); }
+}
 function renderVisitorList(){
   var el=g('visitor-list');
 
@@ -958,6 +983,10 @@ function renderVisitorList(){
   // 仮想来場(オンライン奢り者の売上計上用)は実来場ではないので来場者リストに出さない。
   var active=cache.visits.filter(function(v){ return !v.checkoutPayTime && !v.checkoutTime && !v.isStaff && !v.virtual; });
   var paid=cache.visits.filter(function(v){ return !!v.checkoutPayTime && !v.checkoutTime && !v.isStaff && !v.virtual; });
+  // 閉店中（開店中セッションなし）は全期間の来場が対象になるため、退場処理されずに残った過去の来場が
+  // 「来場中」に紛れ込む。閉店中はこれらを来場中に出さず、「退場処理されていない過去の来場」として別表示する。
+  var stale=[];
+  if(!currentSession){ stale=active.concat(paid); active=[]; paid=[]; }
   var done=cache.allVisits.filter(function(v){ return !!v.checkoutTime && !v.isStaff && !v.virtual; });
 
   // Sort: active/paid by visitTime DESC, done by date+checkoutTime DESC
@@ -978,6 +1007,17 @@ function renderVisitorList(){
 
   var html='';
   if(pendingHtml){ html+=pendingHtml+'<div style="height:14px"></div>'; }
+  if(stale.length){
+    stale.sort(function(a,b){ var da=(a.visitDate||a.id.slice(0,6))+(a.visitTime||''), db_=(b.visitDate||b.id.slice(0,6))+(b.visitTime||''); return db_.localeCompare(da); });
+    html+='<div style="background:#fff4e5;border:1px solid #f0c27a;border-radius:10px;padding:10px 12px;margin-bottom:12px">'
+      +'<div style="font-size:13px;font-weight:700;color:#8a5a10;margin-bottom:4px">⚠ 退場処理されていない過去の来場（'+stale.length+'名）</div>'
+      +'<div style="font-size:11px;color:var(--ink3);line-height:1.6;margin-bottom:8px">閉店時に会計・退場されずに残った来場です。日付を確認し、必要なら「詳」から会計を直してから「まとめて退場済みにする」を押してください（退場時刻はその日の閉店時刻にします）。</div>';
+    stale.forEach(function(v){
+      var d=v.visitDate||v.id.slice(0,6);
+      html+='<div style="font-size:11px;color:#8a5a10;margin:6px 0 2px 4px">📅 '+fmtDate6(d)+'　'+(v.checkoutPayTime?'会計済・未退場':'未会計')+'</div>'+renderVisCard(v, v.checkoutPayTime?'paid':'active');
+    });
+    html+='<button class="btn bp sm" style="margin-top:8px" onclick="closeStaleVisits()">まとめて退場済みにする（'+stale.length+'名）</button></div>';
+  }
   if(active.length){
     html+='<div style="font-size:11px;font-weight:500;color:var(--ink3);letter-spacing:.1em;text-transform:uppercase;margin-bottom:8px;padding-left:4px">来場中（'+active.length+'名）</div>';
     active.forEach(function(v){ html+=renderVisCard(v,'active'); });
