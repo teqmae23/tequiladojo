@@ -2658,6 +2658,8 @@ function calPad(n){return String(n).padStart(2,'0');}
 function calFmtT(h){if(!h||h.length<4)return '';return h.slice(0,2)+':'+h.slice(2,4);}
 // オンライン奢りの支払者の来場（Cloud Functions が作る仮想来場。実際には来店していない）
 function isTreatVisit(v){ return !!(v&&(v.isOnlineTreatPayer||v.virtual)); }
+// カード売上か（店頭カード=2、オンライン奢りはサイトでのカード決済＝online）
+function isCardPay(v){ var p=String(v&&v.payment); return p==='2'||p==='online'||isTreatVisit(v); }
 function calRsvOkText(sch){ if(!sch||!sch.reservable) return ''; var s=calFmtT(String(sch.reservableStart||'')), e=calFmtT(String(sch.reservableEnd||'')); return (s&&e?(s+'～'+e+' '):'')+'予約・貸切可'; }
 // 予約サマリー: 予約人数合計 と 残席（capacity−人数）。text は「予約N名（残M席）」
 function calRsvSummary(rvs, sch){
@@ -4250,12 +4252,14 @@ function renderTree(yymmdd,sessions,visits,orders,cont){
 
   var totalOrders=visibleOrders.filter(function(o){return o.served!==0;}).length;
   var totalAmt=visibleVisits.reduce(function(s,v){return s+(v.amount||0);},0);
-  var totalCardAmt=visibleVisits.reduce(function(s,v){return (String(v.payment)==='2')?s+(v.amount||0):s;},0);
+  var totalCardAmt=visibleVisits.reduce(function(s,v){return (String(v.payment)==='2'&&!isTreatVisit(v))?s+(v.amount||0):s;},0);
+  // オンライン奢り（サイトでのカード決済）もカード売上に含める
+  var treatCardAmt=visibleVisits.reduce(function(s,v){return isTreatVisit(v)?s+(v.amount||0):s;},0);
   // この日に受け取ったツケ清算（カード分はカード合計に含め、内訳を表示）
   var _settles=(_treeTabInfo&&_treeTabInfo.settles)||[];
   var tabSettleCard=_settles.filter(function(r){return String(r.method)==='2';}).reduce(function(s,r){return s+Math.abs(Number(r.amount)||0);},0);
   var totalCardBill=totalCardAmt;
-  totalCardAmt+=tabSettleCard;
+  totalCardAmt+=tabSettleCard+treatCardAmt;
 
   // 以後は visible なものだけ使う
   visits=visibleVisits; orders=visibleOrders;
@@ -4271,7 +4275,7 @@ function renderTree(yymmdd,sessions,visits,orders,cont){
     +(function(){ var n=visits.filter(isTreatVisit).length; return n?' &nbsp;🎁オンライン奢り: <strong>'+n+'</strong>':''; })()
     +' &nbsp;注文: <strong>'+totalOrders+'</strong>'
     +' &nbsp;売上合計: <strong>¥'+totalAmt.toLocaleString()+'</strong>'
-    +' &nbsp;<span style="color:var(--gold-d)">💳カード: <strong>¥'+totalCardAmt.toLocaleString()+'</strong>'+(tabSettleCard?'（会計 ¥'+totalCardBill.toLocaleString()+' ＋ ツケ清算 ¥'+tabSettleCard.toLocaleString()+'）':'')+'</span>'+hiddenNote
+    +' &nbsp;<span style="color:var(--gold-d)">💳カード: <strong>¥'+totalCardAmt.toLocaleString()+'</strong>'+((tabSettleCard||treatCardAmt)?'（会計 ¥'+totalCardBill.toLocaleString()+(treatCardAmt?' ＋ オンライン奢り ¥'+treatCardAmt.toLocaleString():'')+(tabSettleCard?' ＋ ツケ清算 ¥'+tabSettleCard.toLocaleString():'')+'）':'')+'</span>'+hiddenNote
     +(_settles.length?'<div style="font-size:12px;color:#7a4a00;margin-top:4px">🧾 ツケ清算: '+_settles.map(function(r){ return escHtml(treeMemName(r.memberId)||r.memberId||'')+' ¥'+Math.abs(Number(r.amount)||0).toLocaleString()+'（'+escHtml(_tabMethodLabel(r))+'）'; }).join('　')+'</div>':'')
     +'</div>'
     +'<div style="display:flex;gap:6px">'
@@ -4399,6 +4403,10 @@ function renderTree(yymmdd,sessions,visits,orders,cont){
           visDet.push(amtDisp);
         } else if(vis.isStaff){
           visDet.push('¥0'); // スタッフは金額未設定でも0円と明示
+        }
+        // オンライン奢りはサイトでのカード決済
+        if(isTreat){
+          visDet.push('<a href="admin_terminal_payments.html?kind=online" target="_blank" rel="noopener" title="カード決済ログ（オンライン決済）を見る" style="font-size:11px;padding:1px 7px;border-radius:10px;background:#e3eefb;color:#0c447c;font-weight:700;white-space:nowrap;text-decoration:none">💳 カード（オンライン） ↗</a>');
         }
         // 会計方法（現金・カード・ツケ・デポジット等）。カードはクリックでカード決済ログへ
         if(!vis.isStaff && !isTreat && vis.payment!=null && vis.payment!=='' && (vis.checkoutPayTime||vis.checkoutTime)){
@@ -4627,7 +4635,7 @@ function printDayReport(yymmdd){
   var totalVisits=visits.filter(function(v){return !v.isStaff&&!isTreatVisit(v);}).length; // オンライン奢りは来場数に含めない
   var totalOrders=orders.filter(function(o){return o.served!==0&&!o.deleted;}).length;
   var totalSales=visits.filter(function(v){return !v.isStaff;}).reduce(function(s,v){return s+(v.amount||0);},0);
-  var totalCard=visits.filter(function(v){return !v.isStaff;}).reduce(function(s,v){return (String(v.payment)==='2')?s+(v.amount||0):s;},0);
+  var totalCard=visits.filter(function(v){return !v.isStaff;}).reduce(function(s,v){return isCardPay(v)?s+(v.amount||0):s;},0);
 
   var dt=yymmddToDate(yymmdd);
   var DOW=['日','月','火','水','木','金','土'];
@@ -4684,7 +4692,7 @@ function printDayReport(yymmdd){
     var staffVisits=sesVisits.filter(function(v){return v.isStaff;});
     var treatVisits=sesVisits.filter(function(v){return !v.isStaff&&isTreatVisit(v);});
     var sesSales=guestVisits.concat(treatVisits).reduce(function(s,v){return s+(v.amount||0);},0);
-    var sesCard=guestVisits.reduce(function(s,v){return (String(v.payment)==='2')?s+(v.amount||0):s;},0);
+    var sesCard=guestVisits.concat(treatVisits).reduce(function(s,v){return isCardPay(v)?s+(v.amount||0):s;},0);
     var openDisp=ses.openTime?fmtTime(ses.openTime):'—';
     var closeDisp=ses.closeTime?fmtTime(ses.closeTime):'—';
 
@@ -8346,7 +8354,7 @@ async function loadPerfCal(){
         var dayVis=visList.filter(function(v){return v.visitDate===yymmdd;});
         var guestCount=dayVis.filter(function(v){return !v.isStaff&&!isTreatVisit(v);}).length; // オンライン奢りは来場数に含めない
         var sales=dayVis.reduce(function(s,v){return s+(v.amount||0);},0);
-        var cardSales=dayVis.reduce(function(s,v){return (String(v.payment)==='2')?s+(v.amount||0):s;},0);
+        var cardSales=dayVis.reduce(function(s,v){return isCardPay(v)?s+(v.amount||0):s;},0);
         var dayVisIdSet={};
         dayVis.forEach(function(v){dayVisIdSet[v.id]=true;});
 
