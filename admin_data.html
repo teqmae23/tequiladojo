@@ -255,6 +255,9 @@ tbody tr:hover{background:rgba(200,146,30,.025)}
 .tag-visit{background:rgba(40,120,80,.14);color:#1a5e3a}
 .tag-staff{background:rgba(180,140,0,.25);color:#7a5e00}
 .vnode-staff{background:rgba(0,0,0,.18)}
+.tag-treat{background:rgba(200,60,140,.15);color:#8a2d63}
+.vnode-treat{background:rgba(200,60,140,.06)}
+.tree-treat-head{margin:10px 0 2px 20px;padding:4px 10px;font-size:12px;font-weight:700;color:#8a2d63;border-top:1px dashed rgba(200,60,140,.4)}
 .tag-order{background:rgba(30,60,180,.09);color:#1a3090}
 .tree-label{flex:1;font-size:12px;color:var(--ink2);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .tree-acts{display:flex;gap:4px;flex-shrink:0;margin-left:auto}
@@ -1879,7 +1882,7 @@ async function recalcSession(sesId){
     });
 
     // 4. セッション合計を更新
-    var guestCount=sesVisits.filter(function(v){return !v.isStaff;}).length;
+    var guestCount=sesVisits.filter(function(v){return !v.isStaff&&!isTreatVisit(v);}).length; // オンライン奢りは来場数に含めない
     var sales=sesVisits.reduce(function(s,v){return s+(visitAmounts[v.id]||0);},0);
     batch.update(db.collection('sessions').doc(sesId),{guestCount:guestCount,sales:sales});
     await batch.commit();
@@ -2653,6 +2656,8 @@ function calApplyPalette(){ calSaveColors(CAL_BT_COLORS); calApplyColors(); calR
 function calResetPalette(){ CAL_BT_COLORS=CAL_BT_DEFAULT_BG.slice(); calSaveColors(CAL_BT_COLORS); calApplyColors(); calRenderLegend(); calRenderMonth(); }
 function calPad(n){return String(n).padStart(2,'0');}
 function calFmtT(h){if(!h||h.length<4)return '';return h.slice(0,2)+':'+h.slice(2,4);}
+// オンライン奢りの支払者の来場（Cloud Functions が作る仮想来場。実際には来店していない）
+function isTreatVisit(v){ return !!(v&&(v.isOnlineTreatPayer||v.virtual)); }
 function calRsvOkText(sch){ if(!sch||!sch.reservable) return ''; var s=calFmtT(String(sch.reservableStart||'')), e=calFmtT(String(sch.reservableEnd||'')); return (s&&e?(s+'～'+e+' '):'')+'予約・貸切可'; }
 // 予約サマリー: 予約人数合計 と 残席（capacity−人数）。text は「予約N名（残M席）」
 function calRsvSummary(rvs, sch){
@@ -4222,7 +4227,8 @@ function renderTree(yymmdd,sessions,visits,orders,cont){
   html+='<div class="card" style="padding:12px 16px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">'
     +'<div style="font-size:13px;color:var(--ink2)">📅 <strong>'+fmtDate(yymmdd)+'</strong>'
     +' &nbsp;セッション: <strong>'+sessions.length+'</strong>'
-    +' &nbsp;来場: <strong>'+visits.filter(function(v){return !v.isStaff;}).length+'</strong>'
+    +' &nbsp;来場: <strong>'+visits.filter(function(v){return !v.isStaff&&!isTreatVisit(v);}).length+'</strong>'
+    +(function(){ var n=visits.filter(isTreatVisit).length; return n?' &nbsp;🎁オンライン奢り: <strong>'+n+'</strong>':''; })()
     +' &nbsp;注文: <strong>'+totalOrders+'</strong>'
     +' &nbsp;売上合計: <strong>¥'+totalAmt.toLocaleString()+'</strong>'
     +' &nbsp;<span style="color:var(--gold-d)">💳カード: <strong>¥'+totalCardAmt.toLocaleString()+'</strong></span>'+hiddenNote+'</div>'
@@ -4273,7 +4279,10 @@ function renderTree(yymmdd,sessions,visits,orders,cont){
     var sesOrders = orders.filter(function(o){
       return sesVisits.some(function(v){return v.id===(o.visitKey||o.visitId);});
     });
-    var sesGuestCalc = sesVisits.filter(function(v){return !v.isStaff;}).length;
+    // オンライン奢りの支払者（仮想来場）は来場者と分け、来場数には含めない（売上には含める）
+    var sesTreatVisits = sesVisits.filter(isTreatVisit);
+    sesVisits = sesVisits.filter(function(v){ return !isTreatVisit(v); }).concat(sesTreatVisits);
+    var sesGuestCalc = sesVisits.filter(function(v){return !v.isStaff&&!isTreatVisit(v);}).length;
     var sesSalesCalc = sesVisits.reduce(function(s,v){return s+(v.amount||0);},0);
     var sesOrdCalc   = sesOrders.filter(function(o){return o.served!==0;}).length;
 
@@ -4290,6 +4299,7 @@ function renderTree(yymmdd,sessions,visits,orders,cont){
       guestDisp=sesGuestCalc+'名';
     }
     sesDet.push('来場: '+guestDisp);
+    if(sesTreatVisits.length) sesDet.push('🎁オンライン奢り: '+sesTreatVisits.length+'件 ¥'+sesTreatVisits.reduce(function(s,v){return s+(v.amount||0);},0).toLocaleString());
     sesDet.push('注文: '+sesOrdCalc+'件');
 
     // 売上（不一致なら警告）
@@ -4323,12 +4333,18 @@ function renderTree(yymmdd,sessions,visits,orders,cont){
         +'<button class="btn bp sm" style="font-size:11px" data-tree-add-visit="'+yymmdd+'">＋ 来場追加</button>'
         +'</div>';
     } else {
+      var _treatHeaderDone=false;
       sesVisits.forEach(function(vis){
+        var isTreat=isTreatVisit(vis);
+        if(isTreat && !_treatHeaderDone){
+          _treatHeaderDone=true;
+          html+='<div class="tree-treat-head">🎁 オンライン奢り（来店していない支払者・'+sesTreatVisits.length+'件）</div>';
+        }
         var visOrders=orders.filter(function(o){return (o.visitKey||o.visitId)===vis.id;});
         var name=treeMemName(vis.memberId)||'ゲスト ('+vis.id+')';
         var visDet=[];
-        if(vis.visitTime) visDet.push('来場 '+fmtHHMMsession(vis.visitTime,ses));
-        if(vis.checkoutTime) visDet.push('退場 '+fmtHHMMsession(vis.checkoutTime,ses));
+        if(vis.visitTime) visDet.push((isTreat?'奢り ':'来場 ')+fmtHHMMsession(vis.visitTime,ses));
+        if(vis.checkoutTime&&!isTreat) visDet.push('退場 '+fmtHHMMsession(vis.checkoutTime,ses));
         if(vis.amount!=null){
           var ordCalc=visOrders.filter(function(o){return o.served!==0;}).reduce(function(s,o){
             if(o.unitPrice==null)return s;
@@ -4346,10 +4362,10 @@ function renderTree(yymmdd,sessions,visits,orders,cont){
         var isStaffVis=!!vis.isStaff;
 
         html+='<div class="tree-child-visit">';
-        html+='<div class="tree-node vnode'+(isStaffVis?' vnode-staff':'')+'">'
+        html+='<div class="tree-node vnode'+(isStaffVis?' vnode-staff':'')+(isTreat?' vnode-treat':'')+'">'
           +'<span class="tree-toggle" style="margin-left:20px" onclick="treeToggle(\''+visId+'\',this)">▼</span>'
-          +'<span class="tree-tag '+(isStaffVis?'tag-staff':'tag-visit')+'">'+(isStaffVis?'店員':'来場')+'</span>'
-          +'<span class="tree-label"><strong>'+escHtml(name)+'</strong>'+(visDet.length?' &nbsp;'+visDet.join(' / '):'')
+          +'<span class="tree-tag '+(isTreat?'tag-treat':(isStaffVis?'tag-staff':'tag-visit'))+'">'+(isTreat?'奢り':(isStaffVis?'店員':'来場'))+'</span>'
+          +'<span class="tree-label"><strong>'+escHtml(name)+'</strong>'+(visDet.length?' &nbsp;'+visDet.join(' / '):'')+(isTreat&&vis.note?' <span style="font-size:11px;color:#8a3d6b">'+escHtml(vis.note)+'</span>':'')
           +' <button class="btn bs sm" style="font-size:11px;margin-left:4px;vertical-align:middle" data-tree-add-order="'+escHtml(vis.id)+'" data-tree-add-order-member="'+escHtml(vis.memberId||'')+'" title="注文追加">＋注文</button>'
           +' <span style="font-size:10px;color:var(--ink3)" title="来店ID（visitKey）">'+escHtml(vis.id)+(vis.memberId?'（会員'+escHtml(vis.memberId)+'）':'')+'</span></span>'
           +'<div class="tree-acts">'
@@ -4546,7 +4562,7 @@ function printDayReport(yymmdd){
   var fmtS=function(t,ses){ return fmtHHMMsession(t,ses); };
   var yen=function(v){ return v!=null?'¥'+Number(v).toLocaleString():'—'; };
 
-  var totalVisits=visits.filter(function(v){return !v.isStaff;}).length;
+  var totalVisits=visits.filter(function(v){return !v.isStaff&&!isTreatVisit(v);}).length; // オンライン奢りは来場数に含めない
   var totalOrders=orders.filter(function(o){return o.served!==0&&!o.deleted;}).length;
   var totalSales=visits.filter(function(v){return !v.isStaff;}).reduce(function(s,v){return s+(v.amount||0);},0);
   var totalCard=visits.filter(function(v){return !v.isStaff;}).reduce(function(s,v){return (String(v.payment)==='2')?s+(v.amount||0):s;},0);
@@ -4602,9 +4618,10 @@ function printDayReport(yymmdd){
 
   sessions.forEach(function(ses){
     var sesVisits=(sessions.length>1)?getSessionVisits(ses,visits):visits;
-    var guestVisits=sesVisits.filter(function(v){return !v.isStaff;});
+    var guestVisits=sesVisits.filter(function(v){return !v.isStaff&&!isTreatVisit(v);});
     var staffVisits=sesVisits.filter(function(v){return v.isStaff;});
-    var sesSales=guestVisits.reduce(function(s,v){return s+(v.amount||0);},0);
+    var treatVisits=sesVisits.filter(function(v){return !v.isStaff&&isTreatVisit(v);});
+    var sesSales=guestVisits.concat(treatVisits).reduce(function(s,v){return s+(v.amount||0);},0);
     var sesCard=guestVisits.reduce(function(s,v){return (String(v.payment)==='2')?s+(v.amount||0):s;},0);
     var openDisp=ses.openTime?fmtTime(ses.openTime):'—';
     var closeDisp=ses.closeTime?fmtTime(ses.closeTime):'—';
@@ -4656,6 +4673,11 @@ function printDayReport(yymmdd){
       html+='</div></div>';
     });
 
+    if(treatVisits.length){
+      html+='<div class="staff-section">🎁 オンライン奢り（来店なし）: '
+        +treatVisits.map(function(v){ return '<strong>'+escHtml(memName(v.memberId))+'</strong> '+yen(v.amount)+(v.note?' <span style="color:#888">'+escHtml(v.note)+'</span>':''); }).join('　')
+        +'</div>';
+    }
     if(staffVisits.length){
       html+='<div class="staff-section">店員: '
         +staffVisits.map(function(v){
@@ -8260,7 +8282,7 @@ async function loadPerfCal(){
       (function(yymmdd){
         var daySes=sesList.filter(function(s){return s.date===yymmdd;});
         var dayVis=visList.filter(function(v){return v.visitDate===yymmdd;});
-        var guestCount=dayVis.filter(function(v){return !v.isStaff;}).length;
+        var guestCount=dayVis.filter(function(v){return !v.isStaff&&!isTreatVisit(v);}).length; // オンライン奢りは来場数に含めない
         var sales=dayVis.reduce(function(s,v){return s+(v.amount||0);},0);
         var cardSales=dayVis.reduce(function(s,v){return (String(v.payment)==='2')?s+(v.amount||0):s;},0);
         var dayVisIdSet={};
