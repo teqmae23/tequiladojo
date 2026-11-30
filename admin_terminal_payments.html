@@ -192,14 +192,23 @@ tr.r-ng{background:#fdf6f4}
 <!-- この決済にツケ清算が含まれていた場合の記録（後から修正用） -->
 <div id="tab-modal">
   <div class="lm-card">
-    <div class="lm-head">🧾 ツケ清算として記録<button id="tm-close">×</button></div>
+    <div class="lm-head">🧾 この決済に含まれるツケ清算<button id="tm-close">×</button></div>
     <div class="lm-body">
       <div class="lm-pay" id="tm-pay"></div>
-      <div style="font-size:11px;color:var(--ink3);margin-bottom:10px;line-height:1.6">この決済にツケの清算分が含まれていた場合に、ツケの履歴に「清算（カード）」を記録し、決済の内訳を残します。ツケを付けた来場の会計方法が「ツケ」になっていない場合は、下でその来場を選ぶと「ツケ」に直し、ツケを付けた記録も作ります。</div>
-      <div class="lm-row"><label style="font-size:12px;color:var(--ink2);min-width:82px">会員ID</label><input type="text" id="tm-mid" placeholder="例: 260033" style="width:120px"><button class="btn bs sm" id="tm-find">表示</button><span id="tm-mname" style="font-size:13px;font-weight:600"></span></div>
-      <div id="tm-visits" class="lm-visits" style="max-height:240px;margin-bottom:10px"></div>
-      <div class="lm-row"><label style="font-size:12px;color:var(--ink2);min-width:82px">清算額(¥)</label><input type="number" id="tm-amount" min="1" step="1" style="width:120px"><span style="font-size:12px;color:var(--ink3)" id="tm-hint"></span></div>
-      <div class="lm-foot"><div class="sum" id="tm-msg" style="color:var(--red)"></div><button class="btn bp sm" id="tm-save" style="margin-left:auto">記録する</button></div>
+      <div class="lm-row"><label style="font-size:12px;color:var(--ink2);min-width:70px">会員ID</label><input type="text" id="tm-mid" placeholder="例: 260033" style="width:110px"><button class="btn bs sm" id="tm-find">表示</button><span id="tm-mname" style="font-size:14px;font-weight:700"></span></div>
+      <div id="tm-step" style="font-size:13px;line-height:1.7;margin:4px 0 8px"></div>
+      <div style="font-size:12px;font-weight:700;color:var(--ink2);margin:6px 0 4px">ツケの履歴</div>
+      <div id="tm-hist" class="lm-visits" style="max-height:220px;margin-bottom:10px"></div>
+      <div id="tm-new" style="display:none;background:var(--cream2);border-radius:var(--r);padding:10px 12px;margin-bottom:8px">
+        <div style="font-size:13px;margin-bottom:6px">残っているツケを、この決済（カード）で清算した記録を追加</div>
+        <div class="lm-row" style="margin:0"><label style="font-size:12px;min-width:70px">清算額(¥)</label><input type="number" id="tm-amount" min="1" step="1" style="width:110px"><button class="btn bp sm" id="tm-save">この決済で清算として記録</button></div>
+      </div>
+      <details id="tm-adv" style="margin-top:6px"><summary style="font-size:12px;color:var(--ink3);cursor:pointer">ツケを付けた日の会計方法が「ツケ」になっていない場合（上級）</summary>
+        <div style="font-size:11px;color:var(--ink3);margin:6px 0">選んだ来場の会計方法を「ツケ」に直し、ツケを付けた記録とこの決済での清算を同時に記録します。</div>
+        <div id="tm-visits" class="lm-visits" style="max-height:200px;margin-bottom:8px"></div>
+        <button class="btn bs sm" id="tm-fixvisits">選んだ来場をツケにして、この決済で清算</button>
+      </details>
+      <div class="sum" id="tm-msg" style="color:var(--red);margin-top:8px"></div>
     </div>
   </div>
 </div>
@@ -552,17 +561,22 @@ async function cancelAllUnprocessed(){
   }catch(e){ toast("一括中断失敗: "+e.message,"err"); }
 }
 
-// ── ツケ清算として記録（後から修正用） ─────────────────────────
-var tmPay=null, tmMember=null, tmVisits=[];
+// ── この決済に含まれるツケ清算（後から修正用） ─────────────────
+// ① 既にある清算記録（支払方法が未記録・現金など）を「この決済（カード）での清算」に付け替える
+// ② ツケ残高が残っていれば、この決済での清算を新しく記録する
+// ③（上級）ツケを付けた日の会計方法がツケになっていない来場をツケに直して清算まで記録する
+var tmPay=null, tmMember=null, tmVisits=[], tmHist=[];
 var PAYL={'0':'現金','1':'PayPay','2':'カード','3':'PayPal','5':'ツケ','6':'デポジット','9':'その他'};
 function ymd6(d){ return String(d.getFullYear()).slice(2)+pad2(d.getMonth()+1)+pad2(d.getDate()); }
+function md6(d){ return d&&d.length>=6?('20'+d.slice(0,2)+'/'+d.slice(2,4)+'/'+d.slice(4,6)):''; }
+function tmPayDay(){ var d=(tmPay&&tmPay.createdAt&&tmPay.createdAt.toDate)?tmPay.createdAt.toDate():new Date(); return {d6:ymd6(d), t:pad2(d.getHours())+pad2(d.getMinutes())+'00'}; }
 function openTabSettle(payId){
   var r=allRows.find(function(x){ return x.id===payId; }); if(!r) return;
-  tmPay=r; tmMember=null; tmVisits=[];
-  g("tm-pay").innerHTML="決済: <b>¥"+(Number(r.amount)||0).toLocaleString()+"</b> ／ "+esc(fmtTs(r.createdAt))+(r.visitKeys&&r.visitKeys.length?" ／ 来場 "+esc(r.visitKeys.join(", ")):"");
-  g("tm-mid").value=""; g("tm-mname").textContent=""; g("tm-visits").innerHTML="<div class='ec'>会員IDを入れて「表示」を押してください</div>";
-  g("tm-amount").value=""; g("tm-hint").textContent=""; g("tm-msg").textContent="";
-  // 紐づいている来場の会員を初期値に
+  tmPay=r; tmMember=null; tmVisits=[]; tmHist=[];
+  g("tm-pay").innerHTML="カード決済 <b>¥"+(Number(r.amount)||0).toLocaleString()+"</b> ／ "+esc(fmtTs(r.createdAt))
+    +(r.breakdown&&r.breakdown.tabSettle?"<br>現在の内訳: 会計 ¥"+Number(r.breakdown.bill||0).toLocaleString()+" ＋ ツケ清算 ¥"+Number(r.breakdown.tabSettle).toLocaleString():"");
+  g("tm-mid").value=""; g("tm-mname").textContent=""; g("tm-step").innerHTML=""; g("tm-hist").innerHTML="<div class='ec'>会員IDを入れて「表示」を押してください</div>";
+  g("tm-new").style.display="none"; g("tm-visits").innerHTML=""; g("tm-msg").textContent=""; g("tm-adv").open=false;
   if(r.visitKeys&&r.visitKeys.length){
     db.collection("visits").doc(r.visitKeys[0]).get().then(function(v){ if(v.exists&&v.data().memberId){ var m=members.find(function(x){return x.id===v.data().memberId;}); if(m){ g("tm-mid").value=m.memberId||m.id; findTabMember(); } } }).catch(function(){});
   }
@@ -577,69 +591,109 @@ async function findTabMember(){
   var m=members.find(function(x){ return String(x.memberId)===q||x.id===q||String(x.displayId)===q; });
   if(!m){ g("tm-mname").textContent="見つかりません"; return; }
   tmMember=m;
-  g("tm-mname").textContent=(m.nickname||m.name||"")+"（ツケ残高 ¥"+Number(m.tabBalance||0).toLocaleString()+"）";
-  var payDay=(tmPay.createdAt&&tmPay.createdAt.toDate)?ymd6(tmPay.createdAt.toDate()):"999999";
+  var ms=await db.collection("members").doc(m.id).get(); if(ms.exists) tmMember=Object.assign({id:m.id},ms.data());
+  var bal=Number(tmMember.tabBalance||0);
+  g("tm-mname").textContent=(tmMember.nickname||tmMember.name||"")+"　ツケ残高 ¥"+bal.toLocaleString();
+  // ツケの履歴
+  var hs=await db.collection("tabData").where("memberId","==",m.id).get();
+  tmHist=hs.docs.map(function(d){return Object.assign({id:d.id},d.data());}).sort(function(a,b){ return (String(b.date||'')+String(b.time||'')).localeCompare(String(a.date||'')+String(a.time||'')); });
+  var pd=tmPayDay().d6;
+  g("tm-hist").innerHTML=tmHist.length?tmHist.map(function(h){
+    var isSettle=h.kind==='settle'||Number(h.amount)<0;
+    var linked=h.terminalPaymentDocId===tmPay.id;
+    var method=h.methodLabel||PAYL[String(h.method)]||(isSettle?'支払方法の記録なし':'');
+    var act='';
+    if(isSettle){
+      if(linked) act="<span style='color:var(--teal);font-weight:700'>✓ この決済で清算</span>";
+      else if(String(h.method)!=='2') act="<button class='btn bp sm' data-tmlink='"+esc(h.id)+"'>この決済（カード）で払った清算にする</button>";
+    }
+    return "<div class='vrow' style='display:flex;gap:8px;align-items:center;flex-wrap:wrap"+(isSettle&&!linked&&h.date===pd?";background:#fff4e5":"")+"'>"
+      +"<span class='mono'>"+md6(h.date)+"</span>"
+      +"<b style='min-width:70px'>"+(isSettle?"清算 −¥":"ツケ +¥")+Math.abs(Number(h.amount)||0).toLocaleString()+"</b>"
+      +"<span class='dim'>"+esc(method)+"</span><span style='margin-left:auto'>"+act+"</span></div>";
+  }).join(""):"<div class='ec'>ツケの履歴はありません</div>";
+  [].forEach.call(g("tm-hist").querySelectorAll("[data-tmlink]"),function(b){ b.addEventListener("click",function(){ linkSettle(b.getAttribute("data-tmlink")); }); });
+  // 何をすればよいかの案内
+  var cand=tmHist.filter(function(h){ return (h.kind==='settle'||Number(h.amount)<0) && h.terminalPaymentDocId!==tmPay.id && String(h.method)!=='2'; });
+  var step='';
+  if(tmHist.some(function(h){return h.terminalPaymentDocId===tmPay.id;})) step='<span style="color:var(--teal)">✓ この決済のツケ清算は記録済みです。</span>';
+  else if(cand.length) step='👉 ツケはすでに清算済みとして記録されていますが、支払方法が「'+esc(cand[0].methodLabel||PAYL[String(cand[0].method)]||'記録なし')+'」です。<b>'+md6(cand[0].date)+' の清算</b>の「この決済（カード）で払った清算にする」を押してください。';
+  else if(bal>0) step='👉 ツケが ¥'+bal.toLocaleString()+' 残っています。下の「この決済で清算として記録」を押してください。';
+  else step='ツケの履歴に、この決済に結び付けられる清算がありません。ツケを付けた日の会計方法がツケになっていない場合は、下の「上級」を使ってください。';
+  g("tm-step").innerHTML=step;
+  g("tm-new").style.display=bal>0?'block':'none'; g("tm-amount").value=bal>0?Math.min(bal,Number(tmPay.amount)||0):'';
+  // 上級: ツケになっていない来場
   var since=new Date(); since.setDate(since.getDate()-120); var since6=ymd6(since);
   var snap=await db.collection("visits").where("memberId","==",m.id).get();
   tmVisits=snap.docs.map(function(d){return Object.assign({id:d.id},d.data());})
-    .filter(function(v){ var d=v.visitDate||v.id.slice(0,6); return d>=since6 && d<payDay && !v.virtual && (Number(v.amount)||0)>0; })
+    .filter(function(v){ var d=v.visitDate||v.id.slice(0,6); return d>=since6 && d<pd && !v.virtual && (Number(v.amount)||0)>0 && String(v.payment)!=='5'; })
     .sort(function(a,b){ return String(b.visitDate||b.id).localeCompare(String(a.visitDate||a.id)); });
   g("tm-visits").innerHTML=tmVisits.length?tmVisits.map(function(v){
-    var d=v.visitDate||v.id.slice(0,6), isTab=String(v.payment)==="5";
-    return "<label class='vrow' style='display:flex;gap:8px;align-items:center;cursor:"+(isTab?"default":"pointer")+"'>"
-      +(isTab?"<span style='width:16px'>—</span>":"<input type='checkbox' data-tmv='"+esc(v.id)+"'>")
-      +"<span class='mono'>20"+d.slice(0,2)+"/"+d.slice(2,4)+"/"+d.slice(4,6)+"</span> ¥"+(Number(v.amount)||0).toLocaleString()+" <span class='dim'>"+(PAYL[String(v.payment)]||v.payment||"")+(isTab?"（ツケ済）":"")+"</span></label>";
-  }).join(""):"<div class='ec'>この決済日より前の来場（120日以内）はありません</div>";
-  [].forEach.call(g("tm-visits").querySelectorAll("[data-tmv]"),function(c){ c.addEventListener("change",tmRecalc); });
-  tmRecalc();
+    var d=v.visitDate||v.id.slice(0,6);
+    return "<label class='vrow' style='display:flex;gap:8px;align-items:center;cursor:pointer'><input type='checkbox' data-tmv='"+esc(v.id)+"'><span class='mono'>"+md6(d)+"</span> ¥"+(Number(v.amount)||0).toLocaleString()+" <span class='dim'>"+(PAYL[String(v.payment)]||v.payment||"")+"</span></label>";
+  }).join(""):"<div class='ec'>対象の来場はありません</div>";
 }
-function tmChecked(){ return [].map.call(g("tm-visits").querySelectorAll("[data-tmv]:checked"),function(c){ return tmVisits.find(function(v){return v.id===c.getAttribute("data-tmv");}); }).filter(Boolean); }
-function tmRecalc(){
-  var sel=tmChecked(), sum=sel.reduce(function(s,v){return s+(Number(v.amount)||0);},0);
-  var bal=Number((tmMember&&tmMember.tabBalance)||0);
-  if(sum>0) g("tm-amount").value=sum; else if(!g("tm-amount").value && bal>0) g("tm-amount").value=bal;
-  g("tm-hint").textContent=sel.length?("ツケにする来場 "+sel.length+"件 ¥"+sum.toLocaleString()):"";
+function bdFor(amt){ return {bill:(Number(tmPay.amount)||0)-amt,tabSettle:amt,depositAdd:0,depositPay:0}; }
+// ① 既存の清算記録をこの決済（カード）に付け替え
+async function linkSettle(hid){
+  var h=tmHist.find(function(x){return x.id===hid;}); if(!h) return;
+  var amt=Math.abs(Number(h.amount)||0);
+  var prevTab=(tmPay.breakdown&&tmPay.breakdown.tabSettle)||0;
+  if(prevTab+amt>(Number(tmPay.amount)||0)){ g("tm-msg").textContent="清算額が決済額を超えます"; return; }
+  if(!window.confirm(md6(h.date)+" のツケ清算 ¥"+amt.toLocaleString()+" を「この決済（カード）で払った」と記録します。\n決済の内訳は 会計 ¥"+((Number(tmPay.amount)||0)-prevTab-amt).toLocaleString()+" ＋ ツケ清算 ¥"+(prevTab+amt).toLocaleString()+" になります。")) return;
+  var FV=firebase.firestore.FieldValue;
+  var upd={method:'2',methodLabel:'カード',terminalPaymentDocId:tmPay.id,paymentIntentId:tmPay.paymentIntentId||null,note:'ツケ清算（カード）',methodFixedAt:FV.serverTimestamp()};
+  var bd=bdFor(prevTab+amt);
+  try{
+    var b=db.batch();
+    b.update(db.collection("tabData").doc(hid),upd);
+    b.update(db.collection("terminalPayments").doc(tmPay.id),{breakdown:bd,updatedAt:FV.serverTimestamp()});
+    await b.commit();
+    try{ writeJournal("update","tabData",hid,{method:h.method||null,terminalPaymentDocId:h.terminalPaymentDocId||null},{method:'2',terminalPaymentDocId:tmPay.id}); writeJournal("update","terminalPayments",tmPay.id,{breakdown:tmPay.breakdown||null},{breakdown:bd}); }catch(e){}
+    tmPay.breakdown=bd; toast("この決済（カード）でのツケ清算として記録しました","inf"); findTabMember(); load();
+  }catch(e){ g("tm-msg").textContent="記録できませんでした: "+e.message; }
 }
-g("tm-save").addEventListener("click",async function(){
-  if(!tmPay||!tmMember){ g("tm-msg").textContent="会員を表示してください"; return; }
-  var amt=parseInt(g("tm-amount").value,10)||0;
+// ②③ 新しく清算を記録（③では選んだ来場をツケに直す）
+async function saveNewSettle(fixVisits){
+  var sel=fixVisits?[].map.call(g("tm-visits").querySelectorAll("[data-tmv]:checked"),function(c){ return tmVisits.find(function(v){return v.id===c.getAttribute("data-tmv");}); }).filter(Boolean):[];
+  if(fixVisits&&!sel.length){ g("tm-msg").textContent="ツケに直す来場を選んでください"; return; }
+  var amt=fixVisits?sel.reduce(function(s,v){return s+(Number(v.amount)||0);},0):(parseInt(g("tm-amount").value,10)||0);
+  var prevTab=(tmPay.breakdown&&tmPay.breakdown.tabSettle)||0;
   if(amt<=0){ g("tm-msg").textContent="清算額を入力してください"; return; }
-  if(amt>(Number(tmPay.amount)||0)){ g("tm-msg").textContent="清算額が決済額を超えています"; return; }
-  var sel=tmChecked(), addSum=sel.reduce(function(s,v){return s+(Number(v.amount)||0);},0);
-  var payDate=(tmPay.createdAt&&tmPay.createdAt.toDate)?tmPay.createdAt.toDate():new Date();
-  var payDay=ymd6(payDate), payTime=pad2(payDate.getHours())+pad2(payDate.getMinutes())+"00";
-  if(!window.confirm("次の内容で記録します。\n\n会員: "+(tmMember.nickname||tmMember.name)+"\n"
-    +(sel.length?("ツケにする来場: "+sel.map(function(v){var d=v.visitDate||v.id.slice(0,6);return d.slice(2,4)+"/"+d.slice(4,6)+" ¥"+(Number(v.amount)||0).toLocaleString();}).join("、")+"\n"):"")
-    +"ツケ清算: ¥"+amt.toLocaleString()+"（カード・"+payDay.slice(2,4)+"/"+payDay.slice(4,6)+"）\n決済の内訳: 会計 ¥"+((Number(tmPay.amount)||0)-amt).toLocaleString()+" ＋ ツケ清算 ¥"+amt.toLocaleString())) return;
+  if(prevTab+amt>(Number(tmPay.amount)||0)){ g("tm-msg").textContent="清算額が決済額を超えています"; return; }
+  var pdt=tmPayDay();
+  if(!window.confirm((sel.length?("ツケにする来場: "+sel.map(function(v){return md6(v.visitDate||v.id.slice(0,6))+" ¥"+(Number(v.amount)||0).toLocaleString();}).join("、")+"\n"):"")
+    +"ツケ清算: ¥"+amt.toLocaleString()+"（カード・"+md6(pdt.d6)+"）\n決済の内訳: 会計 ¥"+((Number(tmPay.amount)||0)-prevTab-amt).toLocaleString()+" ＋ ツケ清算 ¥"+(prevTab+amt).toLocaleString())) return;
   var FV=firebase.firestore.FieldValue, uid=(firebase.auth().currentUser||{}).uid||null;
   var mref=db.collection("members").doc(tmMember.id);
   try{
     var jl=[];
     await db.runTransaction(function(tx){
       return tx.get(mref).then(function(ms){
-        var bal=Number((ms.data()||{}).tabBalance||0);
-        var run=bal;
+        var bal=Number((ms.data()||{}).tabBalance||0), run=bal;
         sel.forEach(function(v){
           run+=(Number(v.amount)||0);
-          var d=v.visitDate||v.id.slice(0,6);
           tx.update(db.collection("visits").doc(v.id),{payment:"5"});
           jl.push(["visits",v.id,{payment:v.payment||null},{payment:"5"}]);
-          tx.set(db.collection("tabData").doc(),{memberId:tmMember.id,date:d,time:String(v.checkoutPayTime||""),amount:Number(v.amount)||0,balanceAfter:run,kind:"add",source:"manualFix",note:"ツケ払い（後から修正）",staffUid:uid,createdAt:FV.serverTimestamp()});
+          tx.set(db.collection("tabData").doc(),{memberId:tmMember.id,date:v.visitDate||v.id.slice(0,6),time:String(v.checkoutPayTime||""),amount:Number(v.amount)||0,balanceAfter:run,kind:"add",source:"manualFix",note:"ツケ払い（後から修正）",staffUid:uid,createdAt:FV.serverTimestamp()});
         });
         if(amt>run) throw new Error("清算額がツケ残高（¥"+run.toLocaleString()+"）を超えます");
         run-=amt;
-        tx.set(db.collection("tabData").doc(),{memberId:tmMember.id,date:payDay,time:payTime,amount:-amt,balanceAfter:run,kind:"settle",source:"manualFix",note:"ツケ清算（カード）",method:"2",methodLabel:"カード",terminalPaymentDocId:tmPay.id,paymentIntentId:tmPay.paymentIntentId||null,staffUid:uid,createdAt:FV.serverTimestamp()});
+        tx.set(db.collection("tabData").doc(),{memberId:tmMember.id,date:pdt.d6,time:pdt.t,amount:-amt,balanceAfter:run,kind:"settle",source:"manualFix",note:"ツケ清算（カード）",method:"2",methodLabel:"カード",terminalPaymentDocId:tmPay.id,paymentIntentId:tmPay.paymentIntentId||null,staffUid:uid,createdAt:FV.serverTimestamp()});
         tx.update(mref,{tabBalance:run});
         jl.push(["members",tmMember.id,{tabBalance:bal},{tabBalance:run}]);
-        var bd={bill:(Number(tmPay.amount)||0)-amt,tabSettle:amt,depositAdd:0,depositPay:0};
+        var bd=bdFor(prevTab+amt);
         tx.update(db.collection("terminalPayments").doc(tmPay.id),{breakdown:bd,updatedAt:FV.serverTimestamp()});
         jl.push(["terminalPayments",tmPay.id,{breakdown:tmPay.breakdown||null},{breakdown:bd}]);
+        tmPay.breakdown=bd;
       });
     });
     jl.forEach(function(j){ try{ writeJournal("update",j[0],j[1],j[2],j[3]); }catch(e){} });
-    toast("ツケ清算を記録しました","inf"); closeTabSettle(); loadMembers(); load();
+    toast("ツケ清算を記録しました","inf"); loadMembers(); findTabMember(); load();
   }catch(e){ g("tm-msg").textContent="記録できませんでした: "+e.message; }
-});
+}
+g("tm-save").addEventListener("click",function(){ saveNewSettle(false); });
+g("tm-fixvisits").addEventListener("click",function(){ saveNewSettle(true); });
 
 // ── 決済を来場（複数可）に紐づけ ─────────────────────────────
 // 1回の決済で複数人ぶんをまとめて払った場合に対応。伝票を複数選択して紐づける。
