@@ -564,6 +564,22 @@ g("btn-close-store").addEventListener("click",function(){
   performClose(nowStr());
 });
 function performClose(closeTime){
+  // 来場者が残っている（会計・退場していない）と閉店できない。残っている来場者を示して中断する。
+  var _sd=currentSessionDate;
+  if(!_sd){ _performCloseChecked(closeTime); return; }
+  db.collection("visits").where("visitDate","==",_sd).get().then(async function(snap){
+    var left=[];
+    snap.forEach(function(d){ var v=d.data(); if(v.isStaff||v.virtual) return; if(!v.checkoutTime) left.push(Object.assign({id:d.id},v)); });
+    if(!left.length){ _performCloseChecked(closeTime); return; }
+    var names=await Promise.all(left.map(function(v){
+      if(!v.memberId) return Promise.resolve('非会員（'+v.id+'）');
+      return db.collection("members").doc(v.memberId).get().then(function(m){ var md=m.exists?m.data():{}; return (md.nickname||md.name||v.memberId); }).catch(function(){ return v.memberId; });
+    }));
+    var lines=left.map(function(v,i){ return '・'+names[i]+'（'+(v.checkoutPayTime?'会計済・未退場':'未会計')+'）'; });
+    alert('まだ来場者が残っているため閉店できません（'+left.length+'名）。\n\n'+lines.join('\n')+'\n\n来場者一覧で会計・退場をしてから閉店してください。');
+  }).catch(function(e){ toast("来場者の確認に失敗しました: "+e.message,"err"); });
+}
+function _performCloseChecked(closeTime){
   // 閉店時刻が「そのセッションの最終注文時刻」より前だと、注文が閉店後扱いになり集計や
   // 時間帯フィルタが崩れる。最終注文より後の時刻を設定するよう警告して中断する。
   var _sesDate=currentSessionDate;
