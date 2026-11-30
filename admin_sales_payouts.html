@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>売上と入金 — テキーラ道場</title>
+<script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-auth-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-functions-compat.js"></script>
+<script>
+var FIREBASE_CONFIG={
+  apiKey:"AIzaSyD6a3i-N1RyXyAfXmztPQrYtx4x62YGth0",
+  authDomain:"tequiladojo.firebaseapp.com",
+  projectId:"tequiladojo",
+  storageBucket:"tequiladojo.firebasestorage.app",
+  messagingSenderId:"56663296233",
+  appId:"1:56663296233:web:c8cac2fcbeb4faa09e0878",
+  measurementId:"G-KMS18946JQ"
+};
+</script>
+<script src="/auth-role.js?v=20261014"></script>
+<style>
+:root{
+  --bg:#f5f2eb;--panel:#ffffff;--panel2:#faf8f3;--line:#e2dbcc;--line2:#cbc0aa;
+  --ink:#1d1812;--ink2:#433b30;--ink3:#665d4e;
+  --gold-d:#c99a2e;--gold-l:#8a6408;--ok:#1f7a45;--ng:#b3261e;
+  --r:8px;--rl:12px;
+  --sans:'Hiragino Kaku Gothic ProN','Yu Gothic',sans-serif;
+  --mono:'SFMono-Regular',Consolas,monospace;
+}
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+body{font-family:var(--sans);background:var(--bg);color:var(--ink);font-size:15px;line-height:1.6;min-height:100vh}
+button{cursor:pointer;font-family:var(--sans)}
+#gate{display:none;min-height:100vh;align-items:center;justify-content:center;text-align:center;padding:24px}
+.hdr{background:#fff;border-bottom:1px solid var(--line);box-shadow:0 1px 4px rgba(0,0,0,.06);padding:0 16px;height:54px;display:flex;align-items:center;gap:12px;position:sticky;top:0;z-index:40}
+.hdr .ht{font-size:17px;font-weight:700;color:var(--gold-l)}
+.hdr .hr{margin-left:auto;display:flex;gap:8px}
+.hnav{padding:6px 11px;border:1px solid var(--line2);border-radius:6px;color:var(--ink2);font-size:13px;text-decoration:none;background:var(--panel)}
+#app{display:none}
+.wrap{max-width:1100px;margin:0 auto;padding:16px 14px 80px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--rl);padding:14px 16px;margin-bottom:14px}
+.card h3{font-size:15px;color:var(--gold-l);margin-bottom:8px}
+.stats{display:flex;gap:22px;flex-wrap:wrap}
+.stat .lb{font-size:12px;color:var(--ink3)}
+.stat b{display:block;font-size:22px}
+.note{font-size:12px;color:var(--ink3);line-height:1.6;margin-top:6px}
+select{font-family:var(--sans);font-size:14px;padding:5px 8px;border:1px solid var(--line2);border-radius:6px;background:var(--panel2)}
+.btn{padding:6px 12px;border:1px solid var(--line2);border-radius:var(--r);background:var(--panel2);color:var(--ink);font-size:14px}
+table{width:100%;border-collapse:collapse}
+th,td{border-bottom:1px solid var(--line);padding:7px 8px;font-size:14px;text-align:left}
+th{font-size:12px;color:var(--ink3);background:#f3eee3}
+td.r,th.r{text-align:right}
+td.mono{font-family:var(--mono);font-size:13px}
+tr.click{cursor:pointer}
+tr.click:hover td{background:#fbf5e6}
+.badge{display:inline-block;font-size:11px;font-weight:700;padding:1px 8px;border-radius:10px}
+.st-paid{background:#dcf1e3;color:var(--ok)}.st-in_transit{background:#e3eefb;color:#2a5ea8}.st-pending{background:#fff3c4;color:#6d5310}.st-failed,.st-canceled{background:#f3d9d4;color:var(--ng)}
+.ec{text-align:center;color:var(--ink3);padding:30px 0}
+#modal{position:fixed;inset:0;background:rgba(30,25,18,.45);display:none;align-items:flex-start;justify-content:center;padding:24px;overflow-y:auto;z-index:100}
+#modal .box{background:#fff;border-radius:var(--rl);max-width:860px;width:100%;margin-top:20px}
+#modal .mh{display:flex;align-items:center;padding:12px 16px;border-bottom:1px solid var(--line);font-weight:700}
+#modal .mh button{margin-left:auto;border:none;background:none;font-size:20px}
+#modal .mb{padding:14px 16px}
+</style>
+</head>
+<body>
+<div id="gate"><div><div style="font-size:40px">🔒</div><p style="margin:14px 0">オーナー権限が必要です。</p><a class="hnav" href="/tdhome.html">管理トップへ</a></div></div>
+<div id="app">
+  <div class="hdr"><span class="ht">🏦 売上と入金（Stripe）</span><div class="hr"><a class="hnav" href="/admin_terminal_payments.html">💳 カード決済ログ</a><a class="hnav" href="/tdhome.html">🏠 管理トップ</a></div></div>
+  <div class="wrap">
+    <div class="card">
+      <h3>Stripe の残高</h3>
+      <div class="stats">
+        <div class="stat"><span class="lb">入金待ち（処理中の売上）</span><b id="bal-pending">—</b></div>
+        <div class="stat"><span class="lb">入金可能（次回の入金に含まれる）</span><b id="bal-available">—</b></div>
+      </div>
+      <div class="note">カード決済の売上は Stripe の残高に入り、手数料を差し引いて銀行口座へ入金（振込）されます。下の一覧の入金をクリックすると、その入金に含まれる売上・手数料・返金の内訳が見られます。</div>
+    </div>
+    <div class="card">
+      <div style="display:flex;align-items:center;gap:10px;margin-bottom:8px;flex-wrap:wrap">
+        <h3 style="margin:0">入金（振込）一覧</h3>
+        <label style="font-size:13px">期間 <select id="f-range"><option value="90">直近3か月</option><option value="180">直近6か月</option><option value="365">直近1年</option><option value="all">全期間</option></select></label>
+        <button class="btn" id="btn-reload">🔄 更新</button>
+        <span id="po-sum" style="margin-left:auto;font-size:13px;color:var(--ink2)"></span>
+      </div>
+      <div style="overflow-x:auto"><table><thead><tr><th>着金日</th><th class="r">入金額</th><th>状態</th><th>振込先</th><th></th></tr></thead><tbody id="po-rows"><tr><td colspan="5" class="ec">読み込み中…</td></tr></tbody></table></div>
+    </div>
+    <div class="card">
+      <h3>月別の入金</h3>
+      <div style="overflow-x:auto"><table><thead><tr><th>月（着金日）</th><th class="r">入金回数</th><th class="r">入金額</th></tr></thead><tbody id="mo-rows"></tbody></table></div>
+    </div>
+  </div>
+</div>
+<div id="modal"><div class="box"><div class="mh"><span id="md-title">入金の内訳</span><button id="md-x">×</button></div><div class="mb" id="md-body"></div></div></div>
+
+<script>
+if(!firebase.apps.length) firebase.initializeApp(FIREBASE_CONFIG);
+var auth=firebase.auth(), db=firebase.firestore();
+var fns=firebase.app().functions('us-central1');
+function g(id){return document.getElementById(id);}
+function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
+function yen(n){ return '¥'+(Number(n)||0).toLocaleString(); }
+function pad2(n){ return (n<10?'0':'')+n; }
+function fmtDay(sec){ if(!sec) return '—'; var d=new Date(sec*1000); return d.getFullYear()+'/'+pad2(d.getMonth()+1)+'/'+pad2(d.getDate()); }
+function fmtDT(sec){ if(!sec) return '—'; var d=new Date(sec*1000); return fmtDay(sec)+' '+pad2(d.getHours())+':'+pad2(d.getMinutes()); }
+var ST={paid:'入金済',in_transit:'振込中',pending:'準備中',failed:'失敗',canceled:'取消'};
+var CAT={store:'💳 店頭（WisePad）',onlineTreat:'🥃 OL奢り',seminar:'🎓 セミナー',online:'🌐 オンライン（その他）',subscription:'🔁 サブスク',refund:'↩ 返金',other:'その他',adjustment:'調整',stripe_fee:'Stripe手数料'};
+var payouts=[];
+
+AuthRole.requireOwner(auth,function(){ g('app').style.display='block'; load(); },function(){ g('gate').style.display='flex'; });
+g('btn-reload').addEventListener('click',load);
+g('f-range').addEventListener('change',load);
+
+async function load(){
+  g('po-rows').innerHTML='<tr><td colspan="5" class="ec">Stripe から取得中…</td></tr>';
+  var r=g('f-range').value, payload={};
+  if(r!=='all'){ var d=new Date(); d.setDate(d.getDate()-parseInt(r,10)); payload.sinceSec=Math.floor(d.getTime()/1000); }
+  try{
+    var res=await fns.httpsCallable('stripePayouts')(payload);
+    var dd=res.data||{};
+    g('bal-pending').textContent=yen(dd.balance&&dd.balance.pending);
+    g('bal-available').textContent=yen(dd.balance&&dd.balance.available);
+    payouts=(dd.payouts||[]).sort(function(a,b){return (b.arrivalDate||0)-(a.arrivalDate||0);});
+    render();
+  }catch(e){ g('po-rows').innerHTML='<tr><td colspan="5" class="ec">取得失敗: '+esc(e.message)+'</td></tr>'; }
+}
+function render(){
+  var paid=payouts.filter(function(p){return p.status==='paid';});
+  g('po-sum').innerHTML='入金済 '+paid.length+'回 合計 <b>'+yen(paid.reduce(function(s,p){return s+p.amount;},0))+'</b>';
+  g('po-rows').innerHTML=payouts.length?payouts.map(function(p){
+    return '<tr class="click" data-po="'+esc(p.id)+'"><td class="mono">'+fmtDay(p.arrivalDate)+'</td><td class="r"><b>'+yen(p.amount)+'</b></td>'
+      +'<td><span class="badge st-'+esc(p.status)+'">'+(ST[p.status]||esc(p.status))+'</span>'+(p.failureMessage?' <span style="color:var(--ng);font-size:12px">'+esc(p.failureMessage)+'</span>':'')+'</td>'
+      +'<td>'+(p.bankLast4?'口座 ****'+esc(p.bankLast4):'<span style="color:var(--ink3)">—</span>')+'</td><td style="color:var(--gold-l);font-size:13px">内訳を見る ›</td></tr>';
+  }).join(''):'<tr><td colspan="5" class="ec">この期間の入金はありません</td></tr>';
+  [].forEach.call(document.querySelectorAll('[data-po]'),function(tr){ tr.addEventListener('click',function(){ openDetail(tr.getAttribute('data-po')); }); });
+  var byM={};
+  payouts.forEach(function(p){ if(p.status!=='paid'&&p.status!=='in_transit') return; var d=new Date(p.arrivalDate*1000), k=d.getFullYear()+'/'+pad2(d.getMonth()+1); var o=byM[k]||(byM[k]={n:0,amt:0}); o.n++; o.amt+=p.amount; });
+  var ks=Object.keys(byM).sort().reverse();
+  g('mo-rows').innerHTML=ks.length?ks.map(function(k){ return '<tr><td class="mono">'+k+'</td><td class="r">'+byM[k].n+'</td><td class="r"><b>'+yen(byM[k].amt)+'</b></td></tr>'; }).join(''):'<tr><td colspan="3" class="ec">—</td></tr>';
+}
+async function openDetail(id){
+  var p=payouts.find(function(x){return x.id===id;}); if(!p) return;
+  g('md-title').textContent=fmtDay(p.arrivalDate)+' の入金 '+yen(p.amount)+' の内訳';
+  g('md-body').innerHTML='<div class="ec">Stripe から取得中…</div>';
+  g('modal').style.display='flex';
+  try{
+    var res=await fns.httpsCallable('stripePayoutDetail')({payoutId:id});
+    var d=res.data||{}, t=d.totals||{}, bc=t.byCategory||{};
+    var cats=Object.keys(bc).sort(function(a,b){ return Math.abs(bc[b].gross)-Math.abs(bc[a].gross); });
+    var h='<div class="stats" style="margin-bottom:10px">'
+      +'<div class="stat"><span class="lb">売上（返金を差し引き）</span><b>'+yen(t.gross)+'</b></div>'
+      +'<div class="stat"><span class="lb">Stripe 手数料</span><b style="color:var(--ng)">−'+yen(t.fee)+'</b></div>'
+      +'<div class="stat"><span class="lb">入金額</span><b style="color:var(--ok)">'+yen(t.net)+'</b></div></div>'
+      +(t.net!==p.amount?'<div class="note" style="color:var(--ng)">※ 明細の合計（'+yen(t.net)+'）と入金額（'+yen(p.amount)+'）が一致しません。明細が多すぎて途中までしか取得できていない可能性があります。</div>':'')
+      +'<table style="margin:8px 0 14px"><thead><tr><th>種類</th><th class="r">件数</th><th class="r">売上</th><th class="r">手数料</th><th class="r">入金</th></tr></thead><tbody>'
+      +cats.map(function(k){ var c=bc[k]; return '<tr><td>'+(CAT[k]||esc(k))+'</td><td class="r">'+c.count+'</td><td class="r">'+yen(c.gross)+'</td><td class="r">'+yen(c.fee)+'</td><td class="r"><b>'+yen(c.net)+'</b></td></tr>'; }).join('')
+      +'</tbody></table>'
+      +'<div style="font-size:13px;font-weight:700;margin-bottom:4px">明細（'+(d.rows||[]).length+'件）</div>'
+      +'<div style="max-height:360px;overflow-y:auto"><table><thead><tr><th>日時</th><th>種類</th><th>内容</th><th class="r">金額</th><th class="r">手数料</th><th class="r">入金</th></tr></thead><tbody>'
+      +(d.rows||[]).map(function(r){ return '<tr><td class="mono">'+fmtDT(r.created)+'</td><td>'+(CAT[r.category]||esc(r.category))+'</td><td style="font-size:13px">'+esc(r.description||'')+(r.cardBrand?' <span style="color:var(--ink3)">'+esc(String(r.cardBrand).toUpperCase())+(r.cardLast4?' ****'+esc(r.cardLast4):'')+'</span>':'')+'</td><td class="r">'+yen(r.amount)+'</td><td class="r">'+yen(r.fee)+'</td><td class="r">'+yen(r.net)+'</td></tr>'; }).join('')
+      +'</tbody></table></div>';
+    g('md-body').innerHTML=h;
+  }catch(e){ g('md-body').innerHTML='<div class="ec">取得失敗: '+esc(e.message)+'</div>'; }
+}
+g('md-x').addEventListener('click',function(){ g('modal').style.display='none'; });
+g('modal').addEventListener('click',function(e){ if(e.target===g('modal')) g('modal').style.display='none'; });
+</script>
+</body>
+</html>

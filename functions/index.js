@@ -2007,6 +2007,90 @@ exports.onlinePayments = functions
     }
   });
 
+// ── 売上と入金（Stripe の残高・入金(payout)・入金ごとの明細）オーナー専用 ──
+async function _assertOwnerCtx(context) {
+  const role = await resolveStaffRole(context);
+  if (role !== 'owner') throw new functions.https.HttpsError('permission-denied', 'オーナー権限が必要です');
+}
+// 決済の経路を推定: 店頭(WisePad)=card_present、サブスク=invoiceあり、オンライン=Checkout等
+function _txCategory(src) {
+  if (!src || typeof src !== 'object') return 'other';
+  const pmd = src.payment_method_details || {};
+  if (pmd.type === 'card_present' || pmd.type === 'interac_present') return 'store';
+  if (src.invoice) return 'subscription';
+  const md = src.metadata || {};
+  if (md.type === 'onlineTreat') return 'onlineTreat';
+  if (md.type === 'seminar') return 'seminar';
+  return 'online';
+}
+exports.stripePayouts = functions
+  .runWith({ secrets: ['STRIPE_SECRET_KEY'] })
+  .https.onCall(async (data, context) => {
+    await _assertOwnerCtx(context);
+    try {
+      const stripe = require('stripe')(stripeSecretKey.value());
+      const params = { limit: 100 };
+      if (data && data.sinceSec) params.arrival_date = { gte: Math.floor(Number(data.sinceSec)) };
+      const [bal, po] = await Promise.all([stripe.balance.retrieve(), stripe.payouts.list(params)]);
+      const sum = (arr) => (arr || []).filter((x) => x.currency === 'jpy').reduce((s, x) => s + (x.amount || 0), 0);
+      return {
+        balance: { available: sum(bal.available), pending: sum(bal.pending) },
+        payouts: (po.data || []).map((p) => ({
+          id: p.id, amount: p.amount, status: p.status, arrivalDate: p.arrival_date, created: p.created,
+          method: p.method, automatic: !!p.automatic, failureMessage: p.failure_message || null,
+          bankLast4: (p.destination && typeof p.destination === 'object' && p.destination.last4) || null,
+        })),
+        hasMore: !!po.has_more,
+      };
+    } catch (e) {
+      throw new functions.https.HttpsError('internal', '入金情報の取得エラー: ' + ((e && e.message) ? e.message : String(e)));
+    }
+  });
+// 1回の入金に含まれる取引（売上・手数料・返金など）の明細と集計
+exports.stripePayoutDetail = functions
+  .runWith({ secrets: ['STRIPE_SECRET_KEY'], timeoutSeconds: 120 })
+  .https.onCall(async (data, context) => {
+    await _assertOwnerCtx(context);
+    const payoutId = String((data && data.payoutId) || '');
+    if (!payoutId) throw new functions.https.HttpsError('invalid-argument', 'payoutId が必要です');
+    try {
+      const stripe = require('stripe')(stripeSecretKey.value());
+      const txs = [];
+      let starting_after = null;
+      for (let page = 0; page < 10; page++) {
+        const p = { payout: payoutId, limit: 100, expand: ['data.source'] };
+        if (starting_after) p.starting_after = starting_after;
+        const r = await stripe.balanceTransactions.list(p);
+        txs.push(...(r.data || []));
+        if (!r.has_more || !r.data.length) break;
+        starting_after = r.data[r.data.length - 1].id;
+      }
+      const rows = [];
+      const totals = { gross: 0, fee: 0, net: 0, refunds: 0, byCategory: {} };
+      txs.forEach((t) => {
+        if (t.type === 'payout') return; // 入金そのもの
+        const src = t.source && typeof t.source === 'object' ? t.source : null;
+        const chargeSrc = src && src.object === 'refund' ? null : src;
+        const cat = t.type === 'refund' ? 'refund' : (t.type === 'charge' || t.type === 'payment' ? _txCategory(chargeSrc) : t.type);
+        totals.gross += t.amount; totals.fee += t.fee; totals.net += t.net;
+        if (t.type === 'refund') totals.refunds += t.amount;
+        const c = totals.byCategory[cat] || (totals.byCategory[cat] = { count: 0, gross: 0, fee: 0, net: 0 });
+        c.count++; c.gross += t.amount; c.fee += t.fee; c.net += t.net;
+        const card = (chargeSrc && chargeSrc.payment_method_details && (chargeSrc.payment_method_details.card || chargeSrc.payment_method_details.card_present)) || {};
+        rows.push({
+          id: t.id, type: t.type, category: cat, created: t.created, amount: t.amount, fee: t.fee, net: t.net,
+          description: t.description || (chargeSrc && chargeSrc.description) || '',
+          cardBrand: card.brand || null, cardLast4: card.last4 || null,
+          paymentIntentId: (chargeSrc && chargeSrc.payment_intent) || null,
+        });
+      });
+      rows.sort((a, b) => (a.created || 0) - (b.created || 0));
+      return { rows, totals };
+    } catch (e) {
+      throw new functions.https.HttpsError('internal', '入金明細の取得エラー: ' + ((e && e.message) ? e.message : String(e)));
+    }
+  });
+
 // ── 個人テキーラログ: 道場注文からの自動登録 ─────────────────────
 // 会員(有料)の道場注文(tequila/cocktail)を個人ログ(source=auto)へ同期する。
 // 冪等: ログID = 'auto_' + orderId。注文の追加/編集/削除に追従。
