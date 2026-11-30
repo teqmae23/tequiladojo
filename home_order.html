@@ -133,6 +133,9 @@ input,select{font-family:var(--sans)}
 .gift-recipient-item{display:flex;align-items:center;gap:10px;padding:9px 14px;border-bottom:1px solid var(--border);cursor:pointer;user-select:none}
 .gift-recipient-item:hover{background:var(--cream2)}
 .gift-recipient-item.selected{background:#fdf8ea}
+.gift-recipient-item.companion{background:#eef6ff}
+.gift-comp-btn{font-size:11px;padding:3px 9px;border-radius:12px;border:1px solid var(--border2);background:var(--white);color:var(--ink3);white-space:nowrap}
+.gift-recipient-item.companion .gift-comp-btn{background:#2f63b0;border-color:#2f63b0;color:#fff;font-weight:700}
 .gift-recipient-item input[type="checkbox"]{width:16px;height:16px;accent-color:var(--gold-d);flex-shrink:0;pointer-events:none}
 #gift-setting-bar{border-radius:var(--r);padding:7px 12px;margin-bottom:10px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;border:1px solid var(--border)}
 /* ── ローディング・空 ── */
@@ -604,7 +607,7 @@ body.popup-mode .modal-panel{border-radius:0;max-width:100%;box-shadow:none;min-
   <div id="gift-modal-panel">
     <div style="padding:14px 16px 10px;border-bottom:1px solid var(--border);position:sticky;top:0;background:var(--white);z-index:1">
       <div style="font-size:15px;font-weight:600;color:var(--gold-d)">🎁 奢り相手を選択</div>
-      <div style="font-size:11px;color:var(--ink3);margin-top:3px">複数選択可。選択した全員に、同じ商品を奢ります。</div>
+      <div style="font-size:11px;color:var(--ink3);margin-top:3px">複数選択可。行をタップ＝奢る相手。右の「🥂一緒に飲む」＝奢らないが同じものを一緒に飲む人（その人の分はその人の会計に通常価格で計上）。</div>
     </div>
     <div style="overflow-y:auto;flex:1">
       <div id="gift-visitor-section">
@@ -1512,7 +1515,7 @@ function goStep0(){showStep(0);renderVisitors();}
 async function goStep1(){
   if(!flow.visits.length)return;
   // 奢りリセット（payerが変わった場合に備えて）
-  flow.giftTo=[];flow.isGift=false;flow.giftIncludeSelf=false;
+  flow.giftTo=[];flow.isGift=false;flow.giftIncludeSelf=false;flow.giftCompanions=[];
   updateGiftBar();
   // DOMを先に表示してからデータロード・リスト描画
   showStep(1);
@@ -2586,7 +2589,8 @@ async function goStep2(){
     const chargeN=flow.giftTo.length+(selfInc?1:0); // 本人に計上する人数（本人含む場合+1）
     const giftNames=flow.giftTo.map(r=>r.name).join('、');
     giftInfoEl.style.display='block';
-    giftInfoEl.textContent=`🎁 ${flow.giftTo.length}人への奢り: ${giftNames}`+(selfInc?'（＋本人も一緒に飲む）':'');
+    const _comps=(flow.giftCompanions||[]);
+    giftInfoEl.textContent=`🎁 ${flow.giftTo.length}人への奢り: ${giftNames}`+(selfInc?'（＋本人も一緒に飲む）':'')+(_comps.length?`／🥂一緒に飲む（各自払い）: ${_comps.map(c=>c.name).join('、')}　各 ¥${total.toLocaleString()}`:'');
     totalLabelEl.textContent='合計（1人分）';
     document.getElementById('confirm-total').innerHTML=`¥${total.toLocaleString()}<span style="font-size:12px;color:var(--ink3)">×${chargeN}人${selfInc?'（相手'+flow.giftTo.length+'＋本人）':''}=¥${(total*chargeN).toLocaleString()}</span>`;
   }else{
@@ -2727,6 +2731,8 @@ async function confirmOrder(){
   const isGift=flow.isGift&&flow.giftTo.length>0&&flow.visits.length===1;
   const giftRecipients=isGift?flow.giftTo.filter(r=>r.visitKey):[];
   const giftIncludeSelf=isGift&&!!flow.giftIncludeSelf;
+  // 奢りと同時に「一緒に飲む（奢らない＝各自払い）」人。同じ回(batch)に通常価格の注文を作る
+  const giftCompanions=isGift?(flow.giftCompanions||[]).filter(r=>r.visitKey&&!giftRecipients.some(g=>g.visitKey===r.visitKey)):[];
   const giftCount=isGift?giftRecipients.length:0; // isGiftPayer注文が負担する相手人数（×n）。本人分は別行(通常価格×1)で計上
   const giftPayer=isGift?flow.visits[0]:null;
   const giftPayerName=giftPayer?(function(){ const m=giftPayer.memberId&&allMembers[giftPayer.memberId]; return m?(m.nickname||m.name):('ゲスト（'+giftPayer.id+'）'); })():'';
@@ -2767,7 +2773,7 @@ async function confirmOrder(){
 
     // orderGroupIdを全参加者分まとめて採番（書き込み前に確定）
     const orderGroupIdMap={};
-    const allParticipants=[...new Set([...flow.visits.map(v=>v.id),...giftRecipients.map(r=>r.visitKey),...blindStaff.map(s=>s.visitKey)])];
+    const allParticipants=[...new Set([...flow.visits.map(v=>v.id),...giftRecipients.map(r=>r.visitKey),...giftCompanions.map(r=>r.visitKey),...blindStaff.map(s=>s.visitKey)])];
     for(const vk of allParticipants){
       // 常にFirestoreから確認（allGroupsはセッションフィルター外の来店を含まないため）
       // 取得失敗時はcatchに落として中断（空扱いだとorderGroupIdが重複する）
@@ -2781,7 +2787,8 @@ async function confirmOrder(){
     // 必要数をまとめて確保する（複数端末の同時注文でも重複しない）。
     // maxSeqとの大きい方を起点にすることでカウンター未導入期間のIDとも衝突しない。
     const _needed=flow.visits.length*flow.cart.length*(1+giftRecipients.length) + blindStaff.length*blindItems.length
-      + (giftIncludeSelf ? flow.visits.length*flow.cart.length : 0);
+      + (giftIncludeSelf ? flow.visits.length*flow.cart.length : 0)
+      + giftCompanions.length*flow.visits.length*flow.cart.length;
     const _counterRef=db.collection('counters').doc('orderSeq');
     const _seqStart=await db.runTransaction(async tx=>{
       const cs=await tx.get(_counterRef);
@@ -2865,6 +2872,28 @@ async function confirmOrder(){
           };
           fsBatch.set(db.collection('orders').doc(selfDocId),selfData);
           journalEntries.push({docId:selfDocId,data:selfData});
+        }
+        // 一緒に飲む（奢らない）人: その人の来場に通常価格で計上（同じbatchなので「一緒に飲んだ」相手として表示される）
+        for(const comp of giftCompanions){
+          const cDocId=nextOrderId();
+          const cVisit=allVisits.find(v=>v.id===comp.visitKey);
+          const cData={
+            orderDate:useDate,
+            orderTime,customerId:(cVisit&&cVisit.memberId)||comp.memberId||null,visitKey:comp.visitKey,
+            orderGroupId:orderGroupIdMap[comp.visitKey],batchId,itemSeq:i+1,
+            productCode:item.productId,productName:saveName,productType:item.productType,
+            qty:item.qty,unit:item.unit,unitPrice:item.unitPrice,
+            blindId:isBlind?1:0,blindMarkId:isBlind?(item.blindMarkId||null):null,served:defServed,
+            ...(isCocktail?{baseProductCode:item._baseProductCode,baseBottleId:item._baseBottleId||null,baseProductType:item._baseProductType||null,baseSpiritMl:(item._baseSpiritMl||0)*(item.qty||1)}:{}),
+            isGiftCompanion:true,giftCompanionOfVisitKey:visit.id
+          };
+          fsBatch.set(db.collection('orders').doc(cDocId),cData);
+          journalEntries.push({docId:cDocId,data:cData});
+          if(item.productType==='cocktail'&&item._cocktailId){
+            const _ck2={orderId:cDocId,cocktailId:item._cocktailId,baseProductCode:item._baseProductCode||null,baseBottleId:item._baseBottleId||null,baseUnitPrice10ml:item._baseUnitPrice10ml||0,totalAmount:item._totalAmount||0};
+            fsBatch.set(db.collection('cocktailOrders').doc(cDocId),_ck2);
+            journalEntries.push({col:'cocktailOrders',docId:cDocId,data:_ck2});
+          }
         }
       });
     }
@@ -3034,12 +3063,13 @@ function updateGiftBar(){
   if(!bar||!txt)return;
   // ①奢りは単一会員の注文時のみ。複数会員同時注文では奢りボタン自体を出さない。
   if(flow.visits.length!==1){
-    bar.style.display='none'; flow.isGift=false; flow.giftTo=[]; flow.giftIncludeSelf=false; return;
+    bar.style.display='none'; flow.isGift=false; flow.giftTo=[]; flow.giftIncludeSelf=false; flow.giftCompanions=[]; return;
   }
   bar.style.display='';
   if(flow.isGift&&flow.giftTo.length>0){
     const names=flow.giftTo.map(r=>r.name).join('、');
-    txt.textContent=`🎁 奢り: ${names}（${flow.giftTo.length}人分${flow.giftIncludeSelf?'＋本人':''}）`;
+    const comps=(flow.giftCompanions||[]);
+    txt.textContent=`🎁 奢り: ${names}（${flow.giftTo.length}人分${flow.giftIncludeSelf?'＋本人':''}）`+(comps.length?`　🥂一緒に: ${comps.map(c=>c.name).join('、')}（各自払い）`:'');
     txt.style.color='var(--gold-d)';
     bar.style.background='#fdf8ea';
     bar.style.borderColor='rgba(200,146,30,.4)';
@@ -3079,10 +3109,12 @@ async function renderGiftModal(){
       const m=v.memberId&&allMembers[v.memberId];
       const name=m?(m.nickname||m.name):`ゲスト（${v.id}）`;
       const isSel=flow.giftTo.some(r=>r.visitKey===v.id);
-      return`<div class="gift-recipient-item${isSel?' selected':''}" onclick="toggleGiftItem(this)" data-visit-key="${esc(v.id)}" data-member-id="${esc(v.memberId||'')}" data-name="${esc(name)}">
+      const isComp=(flow.giftCompanions||[]).some(r=>r.visitKey===v.id);
+      return`<div class="gift-recipient-item${isSel?' selected':''}${isComp?' companion':''}" onclick="toggleGiftItem(this)" data-visit-key="${esc(v.id)}" data-member-id="${esc(v.memberId||'')}" data-name="${esc(name)}">
         <input type="checkbox"${isSel?' checked':''}>
         <span style="flex:1;font-size:13px;font-weight:500">${esc(name)}</span>
         <span style="font-size:11px;color:var(--ink3)">${v.visitTime?v.visitTime.slice(0,2)+':'+v.visitTime.slice(2,4):''}</span>
+        <button type="button" class="gift-comp-btn" onclick="toggleCompanion(event,this)">🥂一緒に飲む</button>
       </div>`;
     }).join('');
   }else{
@@ -3099,10 +3131,12 @@ async function renderGiftModal(){
       const m=v.memberId&&allMembers[v.memberId];
       const name=m?(m.nickname||m.name||v.memberId):v.memberId||v.id;
       const isSel=flow.giftTo.some(r=>r.visitKey===v.id);
-      return`<div class="gift-recipient-item${isSel?' selected':''}" onclick="toggleGiftItem(this)" data-visit-key="${esc(v.id)}" data-member-id="${esc(v.memberId||'')}" data-name="${esc(name)}">
+      const isComp=(flow.giftCompanions||[]).some(r=>r.visitKey===v.id);
+      return`<div class="gift-recipient-item${isSel?' selected':''}${isComp?' companion':''}" onclick="toggleGiftItem(this)" data-visit-key="${esc(v.id)}" data-member-id="${esc(v.memberId||'')}" data-name="${esc(name)}">
         <input type="checkbox"${isSel?' checked':''}>
         <span style="flex:1;font-size:13px;font-weight:500">${esc(name)}</span>
         <span style="font-size:11px;color:var(--ink3)">スタッフ</span>
+        <button type="button" class="gift-comp-btn" onclick="toggleCompanion(event,this)">🥂一緒に飲む</button>
       </div>`;
     }).join('');
   }else{
@@ -3122,9 +3156,10 @@ function clearGiftModal(){
     const cb=el.querySelector('input[type="checkbox"]');
     if(cb)cb.checked=false;
   });
+  document.querySelectorAll('#gift-modal-overlay .gift-recipient-item').forEach(el=>el.classList.remove('companion'));
   // DOMだけでなく flow 側も即時に奢り解除する。
   // （決定を押さず「キャンセル」で閉じても、確実に通常注文へ戻す＝意図しない奢りを防ぐ）
-  flow.giftTo=[]; flow.isGift=false; flow.giftIncludeSelf=false;
+  flow.giftTo=[]; flow.isGift=false; flow.giftIncludeSelf=false; flow.giftCompanions=[];
   const selfEl=document.getElementById('gift-include-self'); if(selfEl) selfEl.checked=false;
   updateGiftBar();
 }
@@ -3132,8 +3167,17 @@ function clearGiftModal(){
 function toggleGiftItem(itemEl){
   const isSel=itemEl.classList.contains('selected');
   itemEl.classList.toggle('selected',!isSel);
+  if(!isSel) itemEl.classList.remove('companion'); // 奢る相手と「一緒に飲む」は排他
   const cb=itemEl.querySelector('input[type="checkbox"]');
   if(cb)cb.checked=!isSel;
+}
+// 「一緒に飲む（奢らない）」の切替。その人の分は通常の注文（その人の会計）として同じ回の注文に入れる
+function toggleCompanion(ev,btn){
+  ev.stopPropagation();
+  const itemEl=btn.closest('.gift-recipient-item');
+  const on=!itemEl.classList.contains('companion');
+  itemEl.classList.toggle('companion',on);
+  if(on){ itemEl.classList.remove('selected'); const cb=itemEl.querySelector('input[type="checkbox"]'); if(cb)cb.checked=false; }
 }
 
 function applyGift(){
@@ -3144,9 +3188,14 @@ function applyGift(){
   const selfEl=document.getElementById('gift-include-self');
   flow.giftIncludeSelf=!!(selfEl&&selfEl.checked);
   flow.giftTo=selected;
+  const comps=[];
+  document.querySelectorAll('#gift-modal-overlay .gift-recipient-item.companion').forEach(el=>{
+    comps.push({visitKey:el.dataset.visitKey||'',memberId:el.dataset.memberId||'',name:el.dataset.name||''});
+  });
   // 相手0人でも「本人を含む」だけなら奢りではない扱い（通常注文）にする
   flow.isGift=selected.length>0;
-  if(!flow.isGift) flow.giftIncludeSelf=false;
+  flow.giftCompanions=flow.isGift?comps:[];
+  if(!flow.isGift){ flow.giftIncludeSelf=false; if(comps.length) alert('「一緒に飲む」は奢る相手を選んだときに使えます。奢らない場合は通常の複数人注文にしてください。'); }
   closeGiftModal();
   updateGiftBar();
   renderCart();
