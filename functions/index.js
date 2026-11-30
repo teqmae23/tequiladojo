@@ -2018,6 +2018,8 @@ function _txCategory(src) {
   const pmd = src.payment_method_details || {};
   if (pmd.type === 'card_present' || pmd.type === 'interac_present') return 'store';
   if (src.invoice) return 'subscription';
+  // 新しい API ではサブスクの請求が charge.invoice に入らないため、説明（Subscription creation/update/cycle）でも判定
+  if (/^Subscription\b/i.test(String(src.description || ''))) return 'subscription';
   const md = src.metadata || {};
   if (md.type === 'onlineTreat') return 'onlineTreat';
   if (md.type === 'seminar') return 'seminar';
