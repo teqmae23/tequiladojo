@@ -115,6 +115,7 @@ tr.r-ng{background:#fdf6f4}
           <select id="f-kind">
             <option value="store" selected>店頭決済（WisePad 3）</option>
             <option value="sub">サブスク決済（会員課金）</option>
+            <option value="online">オンライン決済（奢り・セミナー等）</option>
           </select>
         </label>
         <label>期間
@@ -237,8 +238,8 @@ g("f-range").addEventListener("change",load);
 g("f-status").addEventListener("change",render);
 g("f-kind").addEventListener("change",function(){
   // サブスク時は「状態」フィルタを隠す（Stripeのpaid請求書のみ取得のため）
-  g("lbl-status").style.display=(gv("f-kind")==="sub")?"none":"";
-  g("btn-show-hidden").style.display=(gv("f-kind")==="sub")?"none":"";
+  g("lbl-status").style.display=(gv("f-kind")!=="store")?"none":"";
+  g("btn-show-hidden").style.display=(gv("f-kind")!=="store")?"none":"";
   load();
 });
 
@@ -337,7 +338,53 @@ async function enrichBrands(rows){
   } finally { _enriching=false; }
 }
 
-function load(){ if(gv("f-kind")==="sub") loadSub(); else loadStore(); }
+function load(){ var k=gv("f-kind"); if(k==="sub") loadSub(); else if(k==="online") loadOnline(); else loadStore(); }
+// オンライン決済（サイトからの単発カード決済: オンライン奢り・セミナー等）は Stripe から都度取得
+async function loadOnline(){
+  g("thead-row").innerHTML=THEAD_ONLINE;
+  g("rows").innerHTML="<tr><td colspan='7' class='ec'>Stripeから取得中…</td></tr>";
+  g("summary").style.display="none";
+  try{
+    var payload={};
+    var range=gv("f-range");
+    if(range!=="all"){
+      var days=(range==="today"?0:parseInt(range,10));
+      var since=new Date(); since.setHours(0,0,0,0); since.setDate(since.getDate()-days);
+      payload.sinceSec=Math.floor(since.getTime()/1000);
+    }
+    var res=await fbFunctions.httpsCallable("onlinePayments")(payload);
+    allRows=(res.data&&res.data.rows)||[];
+    render();
+  }catch(e){
+    g("rows").innerHTML="<tr><td colspan='7' class='ec'>取得失敗: "+esc((e&&e.message)||e)+"</td></tr>";
+  }
+}
+var ONLINE_TYPE={onlineTreat:'🥃 オンライン奢り',seminar:'🎓 セミナー',other:'🛒 その他'};
+function renderOnline(){
+  var rows=allRows.slice().sort(function(a,b){return (b.created||0)-(a.created||0);});
+  var sum=0, ref=0, byType={};
+  rows.forEach(function(r){ sum+=Number(r.amount)||0; ref+=Number(r.refunded)||0; var k=ONLINE_TYPE[r.type]?r.type:'other'; byType[k]=(byType[k]||0)+(Number(r.amount)||0); });
+  g("summary").style.display="flex";
+  g("summary").innerHTML="<div class='it'><span class='lb'>件数</span><b>"+rows.length+"件</b></div>"
+    +"<div class='it'><span class='lb'>合計金額</span><b>¥"+sum.toLocaleString()+"</b></div>"
+    +Object.keys(byType).map(function(k){ return "<div class='it'><span class='lb'>"+ONLINE_TYPE[k]+"</span><b>¥"+byType[k].toLocaleString()+"</b></div>"; }).join("")
+    +(ref?"<div class='it'><span class='lb'>返金</span><b style='color:var(--red)'>¥"+ref.toLocaleString()+"</b></div>":"");
+  if(!rows.length){ g("rows").innerHTML="<tr><td colspan='7' class='ec'>該当するオンライン決済がありません</td></tr>"; return; }
+  g("rows").innerHTML=rows.map(function(r){
+    var who=r.memberId?memberName(r.memberId):(r.customerName||r.customerEmail||"不明");
+    var st=r.refunded?("<span class='badge' style='background:#f3d9d4;color:#8c2818'>返金 ¥"+Number(r.refunded).toLocaleString()+"</span>"):"<span class='badge b-ok'>支払済</span>";
+    var card=r.cardBrand?(esc(String(r.cardBrand).toUpperCase())+(r.cardLast4?" ****"+esc(r.cardLast4):"")):"<span class='dim'>—</span>";
+    return "<tr>"
+      +"<td class='mono'>"+esc(fmtUnix(r.created))+"</td>"
+      +"<td>"+(ONLINE_TYPE[r.type]||ONLINE_TYPE.other)+"</td>"
+      +"<td><b>"+esc(who)+"</b></td>"
+      +"<td>"+esc(r.title||"")+"</td>"
+      +"<td class='amt'>¥"+(Number(r.amount)||0).toLocaleString()+"</td>"
+      +"<td>"+st+"</td>"
+      +"<td>"+card+(r.receiptUrl?" <a href='"+esc(r.receiptUrl)+"' target='_blank' rel='noopener' style='color:var(--gold-d)'>領収書 ↗</a>":"")+"</td>"
+    +"</tr>";
+  }).join("");
+}
 
 async function loadStore(){
   g("rows").innerHTML="<tr><td colspan='9' class='ec'>読込中…</td></tr>";
@@ -381,9 +428,11 @@ async function loadSub(){
 }
 
 var THEAD_STORE="<th style='width:28px'><input type='checkbox' id='sel-all' title='非表示にできる行（失敗・中止）をすべて選択'></th><th>日時</th><th>状態</th><th>経路</th><th style='text-align:right'>金額</th><th>ブランド</th><th>PaymentIntent</th><th>対象来場</th><th>エラー/備考</th>";
+var THEAD_ONLINE="<th>日時</th><th>種類</th><th>会員</th><th>内容</th><th style='text-align:right'>金額</th><th>状態</th><th>カード／領収書</th>";
 var THEAD_SUB="<th>日時</th><th>会員</th><th>プラン</th><th style='text-align:right'>金額</th><th>状態</th><th>請求書</th>";
 function render(){
   if(gv("f-kind")==="sub"){ g("thead-row").innerHTML=THEAD_SUB; renderSub(); }
+  else if(gv("f-kind")==="online"){ g("thead-row").innerHTML=THEAD_ONLINE; renderOnline(); }
   else { g("thead-row").innerHTML=THEAD_STORE; renderStore(); }
 }
 
