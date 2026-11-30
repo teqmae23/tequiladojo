@@ -2699,8 +2699,29 @@ exports.drinkOnlineTreat = functions
     // 'T'+treatId を付けつつ先頭は営業日(6桁)を維持。売上集計は visitDate フィールドで拾われる。
     const payerVisitKey = useDate + 'T' + treatId;
 
+    // ソーダ割りは通常注文と同じく「カクテル（ソーダ割り）」1行で記録する
+    //   productType:'cocktail'、productName:'ソーダ割り（銘柄×30ml）'、baseProductCode/baseBottleId/baseSpiritMl を保持。
+    let soda = null;
+    if (t.soda) {
+      let cocktailId = 'SODA', cocktailName = 'ソーダ割り';
+      try {
+        const cq = await db.collection('cocktailMaster').where('name', '==', 'ソーダ割り').limit(1).get();
+        if (!cq.empty) { cocktailId = cq.docs[0].id; cocktailName = cq.docs[0].data().name || cocktailName; }
+      } catch (e) { /* マスタが引けなくても記録は続行 */ }
+      let baseMasterId = null;
+      try {
+        const bd = await db.collection('bottleData').doc(String(t.baseBottleId || t.baseProductCode)).get();
+        if (bd.exists) baseMasterId = bd.data().bottleId || null;
+      } catch (e) { /* ignore */ }
+      soda = {
+        cocktailId, baseMasterId,
+        name: cocktailName + '（' + t.baseName + '×' + t.ml + 'ml）',
+        base: { baseProductCode: t.baseProductCode, baseBottleId: baseMasterId, baseProductType: 'tequila', baseSpiritMl: t.ml },
+      };
+    }
+
     // 注文ID採番（受取人分 + 奢り者分）
-    const nLines = t.soda ? 2 : 1;
+    const nLines = 1;
     const dateSnap = await db.collection('orders').where('orderDate', '==', useDate).get();
     let maxSeq = 0, maxBatch = 0;
     dateSnap.docs.forEach((d) => {
@@ -2741,50 +2762,42 @@ exports.drinkOnlineTreat = functions
     {
       const docId = useDate + String(++seq).padStart(3, '0');
       orderIds.push(docId);
-      batch.set(db.collection('orders').doc(docId), {
+      const line = soda
+        ? Object.assign({ productCode: soda.cocktailId, productName: soda.name, productType: 'cocktail', qty: 1, unit: '杯' }, soda.base)
+        : { productCode: t.baseProductCode, productName: t.baseName, productType: 'tequila', qty: t.ml, unit: 'ml', baseProductCode: t.baseProductCode };
+      batch.set(db.collection('orders').doc(docId), Object.assign({
         orderDate: useDate, orderTime, customerId: recipientKey, visitKey, orderGroupId, batchId,
-        itemSeq: 1, productCode: t.baseProductCode, productName: t.baseName, productType: 'tequila',
-        qty: t.ml, unit: 'ml', unitPrice: 0, baseProductCode: t.baseProductCode,
+        itemSeq: 1, unitPrice: 0,
         blindId: 0, blindMarkId: null, served: 1,
         isGiftRecipient: true, giftFromName: payerName, giftFromMemberId: t.fromMemberId, giftFromVisitKey: payerVisitKey,
         isOnlineTreat: true, treatId,
-      });
-    }
-    if (t.soda) {
-      const docId = useDate + String(++seq).padStart(3, '0');
-      orderIds.push(docId);
-      batch.set(db.collection('orders').doc(docId), {
-        orderDate: useDate, orderTime, customerId: recipientKey, visitKey, orderGroupId, batchId,
-        itemSeq: 2, productCode: 'SODA', productName: 'ソーダ割り（ソーダ代）', productType: 'misc',
-        qty: 1, unit: '杯', unitPrice: 0,
-        blindId: 0, blindMarkId: null, served: 1,
-        isGiftRecipient: true, giftFromName: payerName, giftFromMemberId: t.fromMemberId, giftFromVisitKey: payerVisitKey,
-        isOnlineTreat: true, treatId,
-      });
+      }, line));
     }
 
     // ② 奢り者の課金オーダー（金額）— 仮想来場に紐づく。served:3（会計済・提供待ち行列には出さない）。
     //    isGiftPayer で飲酒ml集計からは除外。注文一覧(キッチン)には virtual 来場なので表示されない。
     {
       const docId = useDate + String(++seq).padStart(3, '0');
-      batch.set(db.collection('orders').doc(docId), {
+      // ソーダ割り: 1杯の金額 = テキーラ30ml分 + ソーダ代（＝奢りの支払額）
+      const sodaPrice = soda ? (Number(t.amount) || (Math.round((Number(t.unitPrice10) || 0) * t.ml / 10) + 100)) : 0;
+      const line = soda
+        ? Object.assign({ productCode: soda.cocktailId, productName: soda.name, productType: 'cocktail', qty: 1, unit: '杯', unitPrice: sodaPrice }, soda.base)
+        : { productCode: t.baseProductCode, productName: t.baseName, productType: 'tequila', qty: t.ml, unit: 'ml', unitPrice: t.unitPrice10, baseProductCode: t.baseProductCode };
+      batch.set(db.collection('orders').doc(docId), Object.assign({
         orderDate: useDate, orderTime, customerId: t.fromMemberId, visitKey: payerVisitKey, orderGroupId: payerGroupId, batchId,
-        itemSeq: 1, productCode: t.baseProductCode, productName: t.baseName, productType: 'tequila',
-        qty: t.ml, unit: 'ml', unitPrice: t.unitPrice10, baseProductCode: t.baseProductCode,
+        itemSeq: 1,
         blindId: 0, blindMarkId: null, served: 3,
         isGiftPayer: true, giftCount: 1, giftTo: [{ name: t.toMemberName || '', memberId: t.toMemberId, visitKey: visitKey }],
         isOnlineTreatPayer: true, treatId,
-      });
-    }
-    if (t.soda) {
-      const docId = useDate + String(++seq).padStart(3, '0');
-      batch.set(db.collection('orders').doc(docId), {
-        orderDate: useDate, orderTime, customerId: t.fromMemberId, visitKey: payerVisitKey, orderGroupId: payerGroupId, batchId,
-        itemSeq: 2, productCode: 'SODA', productName: 'ソーダ割り（ソーダ代）', productType: 'misc',
-        qty: 1, unit: '杯', unitPrice: 100,
-        blindId: 0, blindMarkId: null, served: 3,
-        isOnlineTreatPayer: true, treatId,
-      });
+      }, line));
+      // 通常のカクテル注文と同じく cocktailOrders にも記録（カクテル売上の集計用）
+      if (soda) {
+        batch.set(db.collection('cocktailOrders').doc(docId), {
+          orderId: docId, cocktailId: soda.cocktailId,
+          baseProductCode: t.baseProductCode || null, baseBottleId: soda.baseMasterId || null,
+          baseUnitPrice10ml: Number(t.unitPrice10) || 0, totalAmount: sodaPrice,
+        });
+      }
     }
 
     batch.update(tref, {
