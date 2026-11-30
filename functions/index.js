@@ -1958,6 +1958,52 @@ exports.subscriptionPayments = functions
     }
   });
 
+// ── オンライン決済（サイトからのカード決済: オンライン奢り・セミナー等）の一覧 ──
+// Stripe Checkout の単発決済（mode=payment）のうち支払い済みのものを返す。サブスク・店頭決済は別系統。
+exports.onlinePayments = functions
+  .runWith({ secrets: ['STRIPE_SECRET_KEY'] })
+  .https.onCall(async (data, context) => {
+    await assertStaff(context);
+    try {
+      const stripe = require('stripe')(stripeSecretKey.value());
+      const params = { limit: 100, expand: ['data.payment_intent', 'data.payment_intent.latest_charge'] };
+      if (data && data.sinceSec) params.created = { gte: Math.floor(Number(data.sinceSec)) };
+      const list = await stripe.checkout.sessions.list(params);
+      const sessions = (list.data || []).filter((ss) => ss.mode === 'payment' && ss.payment_status === 'paid');
+      const rows = [];
+      for (const ss of sessions) {
+        const md = ss.metadata || {};
+        const pi = ss.payment_intent && typeof ss.payment_intent === 'object' ? ss.payment_intent : null;
+        const ch = pi && pi.latest_charge && typeof pi.latest_charge === 'object' ? pi.latest_charge : null;
+        const card = (ch && ch.payment_method_details && ch.payment_method_details.card) || {};
+        const row = {
+          id: ss.id, created: ss.created || null, amount: ss.amount_total || 0,
+          type: md.type || 'other', memberId: md.memberId || ss.client_reference_id || null,
+          customerEmail: (ss.customer_details && ss.customer_details.email) || null,
+          customerName: (ss.customer_details && ss.customer_details.name) || null,
+          paymentIntentId: pi ? pi.id : (typeof ss.payment_intent === 'string' ? ss.payment_intent : null),
+          refunded: ch ? (ch.amount_refunded || 0) : 0,
+          cardBrand: card.brand || null, cardLast4: card.last4 || null,
+          receiptUrl: ch ? (ch.receipt_url || null) : null,
+          title: '',
+        };
+        try {
+          if (row.type === 'onlineTreat' && md.treatId) {
+            const t = await db.collection('onlineTreats').doc(md.treatId).get();
+            if (t.exists) { const d = t.data(); row.title = (d.fromMemberName || '') + ' → ' + (d.toMemberName || '') + '：' + (d.style === 'soda' ? 'ソーダ割り' : 'ストレート') + ' ' + (d.ml || '') + 'ml・' + (d.baseName || ''); row.treatStatus = d.status || null; }
+          } else if (row.type === 'seminar' && md.seminarId) {
+            const sm = await db.collection('seminars').doc(md.seminarId).get();
+            row.title = sm.exists ? (sm.data().title || 'セミナー') : 'セミナー';
+          }
+        } catch (e) { /* 名称が引けなくても一覧は返す */ }
+        rows.push(row);
+      }
+      return { rows, hasMore: !!list.has_more };
+    } catch (e) {
+      throw new functions.https.HttpsError('internal', 'オンライン決済の取得エラー: ' + ((e && e.message) ? e.message : String(e)));
+    }
+  });
+
 // ── 個人テキーラログ: 道場注文からの自動登録 ─────────────────────
 // 会員(有料)の道場注文(tequila/cocktail)を個人ログ(source=auto)へ同期する。
 // 冪等: ログID = 'auto_' + orderId。注文の追加/編集/削除に追従。
