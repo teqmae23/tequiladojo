@@ -89,6 +89,10 @@ button{cursor:pointer;font-family:var(--sans)}
         <span class="fchip" data-st="served" onclick="setRecFilter('served')">提供済み</span>
         <span class="fchip" data-st="cancelled" onclick="setRecFilter('cancelled')">キャンセル</span>
       </div>
+      <div style="margin:8px 0 10px;display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <button type="button" id="btn-migrate-soda" style="font-size:12px;padding:6px 12px;border:1px solid #c9b27a;border-radius:8px;background:#fbf5e6;color:#6d5310;cursor:pointer" onclick="migrateSoda()">🔧 過去のソーダ割り奢りを1行の記録に変換</button>
+        <span style="font-size:11px;color:#888">「テキーラ30ml＋ソーダ代」の2行で記録された過去分を「ソーダ割り（銘柄×30ml）1杯」に直します（オーナーのみ・金額は変わりません）</span>
+      </div>
       <div id="records-list"><div class="ec">読み込み中...</div></div>
     </div>
   </div>
@@ -128,6 +132,21 @@ function treatNom(t){ var b=(t.baseBottleId&&bdById[t.baseBottleId]); return _no
 function treatLine(t){ var n=treatNom(t); return (t.style==='soda'?'ソーダ割り':'ストレート')+' '+t.ml+'ml・'+esc(treatName(t))+(n?('（NOM '+esc(n)+'）'):''); }
 function loadBottles(){ db.collection('bottleData').get().then(function(snap){ snap.forEach(function(d){ bdById[d.id]=Object.assign({id:d.id},d.data()); }); render(); }).catch(function(){}); }
 
+// 過去のソーダ割り奢りの記録を通常注文と同じ1行形式に変換（Cloud Functions: migrateOnlineTreatSoda）
+async function migrateSoda(){
+  var btn=g('btn-migrate-soda'); btn.disabled=true; var prev=btn.textContent; btn.textContent='対象を確認中…';
+  try{
+    var pre=await fnsC.httpsCallable('migrateOnlineTreatSoda')({dryRun:true});
+    var d=pre.data||{};
+    if(!d.count){ toast('変換が必要な過去の記録はありません'); return; }
+    var lines=(d.results||[]).map(function(r){ return '・'+(r.orderDate||'')+' '+r.from+' → '+r.to+'：'+(r.lines[0]?r.lines[0].newName:''); }).join('\n');
+    if(!confirm('次の '+d.count+' 件の奢りを変換します。\n\n'+lines+'\n\n奢り者・受取人それぞれの「テキーラ30ml」行を「ソーダ割り（銘柄×30ml）1杯」に書き換え、「ソーダ代」行を削除します（来場金額の合計は変わりません）。よろしいですか？')) return;
+    btn.textContent='変換中…';
+    var res=await fnsC.httpsCallable('migrateOnlineTreatSoda')({dryRun:false});
+    toast((res.data&&res.data.count||0)+'件の奢りを変換しました');
+  }catch(e){ toast('変換に失敗しました: '+(e&&e.message||e),'err'); }
+  finally{ btn.disabled=false; btn.textContent=prev; }
+}
 function setTab(tab){
   curTab=tab;
   g('tab-pending').classList.toggle('on',tab==='pending');
