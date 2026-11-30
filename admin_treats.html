@@ -51,6 +51,25 @@ button{cursor:pointer;font-family:var(--sans)}
 .btn-ok{background:var(--gold-d);color:#fff}
 .btn-cancel{background:var(--red-l);color:var(--red);border:1px solid #e0b0a5!important}
 .ec{text-align:center;color:var(--ink3);font-size:13px;padding:36px 0}
+/* 日付ごとのツリー */
+.toplinks{display:flex;justify-content:flex-end;margin-bottom:10px}
+.toplinks a{font-size:13px;font-weight:700;color:var(--gold-d);text-decoration:none;border:1px solid var(--border2);background:var(--white);border-radius:18px;padding:6px 14px}
+.dgrp{background:var(--white);border:1px solid var(--border);border-radius:var(--rl);margin-bottom:10px;overflow:hidden}
+.dhead{display:flex;align-items:center;gap:8px;padding:10px 14px;cursor:pointer;user-select:none;font-weight:700;font-size:14px;background:var(--cream)}
+.dhead .arr{color:var(--gold-d);transition:transform .15s;display:inline-block}
+.dgrp.open .dhead .arr{transform:rotate(90deg)}
+.dhead .dsum{margin-left:auto;font-size:12px;font-weight:600;color:var(--ink3)}
+.dbody{display:none;padding:4px 10px 8px}
+.dgrp.open .dbody{display:block}
+.trow{display:flex;align-items:center;gap:8px;padding:9px 8px;border-bottom:1px solid var(--border);cursor:pointer;font-size:14px}
+.trow:last-child{border-bottom:none}
+.trow:hover{background:var(--cream)}
+.trow .arr{color:var(--ink3);font-size:11px;transition:transform .15s;display:inline-block}
+.trow.open .arr{transform:rotate(90deg)}
+.trow .dot{width:9px;height:9px;border-radius:50%;flex:0 0 auto}
+.tdet{display:none;padding:2px 0 6px 18px}
+.tdet.open{display:block}
+.tdet .card{margin-bottom:6px;box-shadow:none}
 #toasts{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);z-index:9999;display:flex;flex-direction:column;gap:6px;width:calc(100% - 32px);max-width:380px}
 .toast{background:#241c0e;color:#fff;padding:10px 16px;border-radius:10px;font-size:13px;text-align:center;box-shadow:var(--shadow-lg)}
 .toast.err{background:#8c2818}
@@ -71,6 +90,7 @@ button{cursor:pointer;font-family:var(--sans)}
 <div id="app" style="display:none">
   <div class="topbar"><span class="t">🥃 オンライン奢り管理</span><span id="temail" style="color:rgba(255,255,255,.6);font-size:11px;flex:1"></span><a class="tlogout" href="/tdhome.html">🏠 管理TOP</a><button class="tlogout" id="btn-logout">ログアウト</button></div>
   <div class="content">
+    <div class="toplinks"><a href="/home_order.html">📋 注文一覧へ →</a></div>
     <div class="tabs">
       <button class="tab on" id="tab-pending" onclick="setTab('pending')">承認待ち<span class="b" id="pend-badge" style="display:none">0</span></button>
       <button class="tab" id="tab-records" onclick="setTab('records')">奢り実績</button>
@@ -178,17 +198,51 @@ function cardHtml(t, withActions){
     +'<div class="c-sub">'+esc(sub)+(t.refundId?' ／ 返金済':'')+'</div>'
     +msg+rep+acts+'</div>';
 }
+// ── 日付ごとのツリー表示（明細は「〇 → 〇」だけ。クリックで内容を展開） ──
+var openDates={}, openItems={}, _dateInit={};
+var ST_DOT={created:'#bbb',paid:'#e0952a',approved:'#7a5fc6',drinking:'#2e9a5c',served:'#2f7fc4',cancelled:'#c2594a'};
+function treatDate(t){
+  var ts=t.createdAt; var d=ts&&ts.toDate?ts.toDate():null; if(!d) return '日付不明';
+  var p=function(n){return String(n).padStart(2,'0');};
+  return d.getFullYear()+'/'+p(d.getMonth()+1)+'/'+p(d.getDate())+'（'+['日','月','火','水','木','金','土'][d.getDay()]+'）';
+}
+function treeHtml(list, withActions, key){
+  if(!list.length) return '';
+  var groups=[], byD={};
+  list.forEach(function(t){ var dk=treatDate(t); if(!byD[dk]){ byD[dk]=[]; groups.push(dk); } byD[dk].push(t); });
+  // 初回表示: 承認待ちタブは全日付を開く／実績タブは最新の日付だけ開く
+  if(!_dateInit[key]){ _dateInit[key]=true; groups.forEach(function(dk,i){ if(withActions||i===0) openDates[key+'|'+dk]=true; }); }
+  return groups.map(function(dk){
+    var items=byD[dk], sum=items.filter(function(t){return t.status!=='cancelled';}).reduce(function(s,t){return s+(Number(t.amount)||0);},0);
+    var gk=key+'|'+dk;
+    return '<div class="dgrp'+(openDates[gk]?' open':'')+'"><div class="dhead" data-dgrp="'+esc(gk)+'"><span class="arr">▶</span>📅 '+esc(dk)
+      +'<span class="dsum">'+items.length+'件'+(sum?' ／ ¥'+sum.toLocaleString():'')+'</span></div><div class="dbody">'
+      +items.map(function(t){
+        var ik=key+'|'+t.id, op=!!openItems[ik];
+        return '<div class="trow'+(op?' open':'')+'" data-item="'+esc(ik)+'" title="'+esc(stLabel(t.status))+'"><span class="arr">▶</span>'
+          +'<span class="dot" style="background:'+(ST_DOT[t.status]||'#bbb')+'"></span>'
+          +esc(t.fromMemberName||'')+' → '+esc(t.toMemberName||'')+'</div>'
+          +'<div class="tdet'+(op?' open':'')+'">'+cardHtml(t,withActions)+'</div>';
+      }).join('')+'</div></div>';
+  }).join('');
+}
+document.addEventListener('click',function(e){
+  var h=e.target.closest&&e.target.closest('[data-dgrp]');
+  if(h){ var k=h.getAttribute('data-dgrp'); openDates[k]=!openDates[k]; h.parentNode.classList.toggle('open',!!openDates[k]); return; }
+  var r=e.target.closest&&e.target.closest('[data-item]');
+  if(r){ var ik=r.getAttribute('data-item'); openItems[ik]=!openItems[ik]; r.classList.toggle('open',!!openItems[ik]); if(r.nextElementSibling) r.nextElementSibling.classList.toggle('open',!!openItems[ik]); }
+});
 function render(){
   // 要対応＝承認待ち(paid) と 承認済で飲む待ち(approved)。paid を先、次に approved、各々古い順。
   var pend=allTreats.filter(function(t){return t.status==='paid'||t.status==='approved';})
     .sort(function(a,b){ var r={paid:0,approved:1}; return (r[a.status]-r[b.status])||(tsMs(a)-tsMs(b)); });
   var pb=g('pend-badge'); if(pb){ pb.style.display=pend.length?'inline-block':'none'; pb.textContent=pend.length; }
   if(curTab==='pending'){
-    g('pending-list').innerHTML=pend.length?pend.map(function(t){return cardHtml(t,true);}).join(''):'<div class="ec">承認待ちの奢りはありません</div>';
+    g('pending-list').innerHTML=pend.length?treeHtml(pend.slice().sort(function(a,b){return tsMs(b)-tsMs(a);}),true,'p'):'<div class="ec">承認待ちの奢りはありません</div>';
   }else{
     var list=allTreats.slice().sort(function(a,b){return tsMs(b)-tsMs(a);});
     if(recFilter) list=list.filter(function(t){return t.status===recFilter;});
-    g('records-list').innerHTML=list.length?list.map(function(t){return cardHtml(t,false);}).join(''):'<div class="ec">該当する奢りはありません</div>';
+    g('records-list').innerHTML=list.length?treeHtml(list,false,'r'):'<div class="ec">該当する奢りはありません</div>';
   }
 }
 
