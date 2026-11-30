@@ -62,6 +62,14 @@ tr.r-ng{background:#fdf6f4}
 .toast.err{background:var(--red)}.toast.inf{background:var(--teal)}
 .btn.sm{padding:5px 10px;font-size:11px}
 .b-card{background:#dde8f3;color:#0c447c}
+.calg{display:grid;grid-template-columns:repeat(7,1fr);gap:4px}
+.calh{text-align:center;font-size:12px;color:var(--ink3);font-weight:700}
+.cald{min-height:78px;border:1px solid var(--border);border-radius:8px;padding:4px 6px;background:#fff;cursor:pointer;font-size:11px;line-height:1.5}
+.cald:hover{border-color:var(--gold-d)}
+.cald.empty{background:transparent;border:none;cursor:default}
+.cald .dn{font-weight:700;font-size:12px}
+.cald .tot{font-weight:700;font-size:13px;color:var(--ink)}
+.cald .k{color:var(--ink3)}
 #link-modal{position:fixed;inset:0;background:rgba(24,17,10,.45);z-index:1000;display:none;align-items:flex-start;justify-content:center;padding:24px;overflow-y:auto}
 .lm-card{width:100%;max-width:520px;background:var(--white);border-radius:var(--rl);box-shadow:var(--shadow-lg);margin-top:30px}
 .lm-head{display:flex;align-items:center;padding:14px 18px;border-bottom:1px solid var(--border);font-weight:600;font-size:15px}
@@ -113,6 +121,7 @@ tr.r-ng{background:#fdf6f4}
       <div class="toolbar2">
         <label>種別
           <select id="f-kind">
+            <option value="all">全件（店頭・オンライン・サブスク）</option>
             <option value="store" selected>店頭決済（WisePad 3）</option>
             <option value="sub">サブスク決済（会員課金）</option>
             <option value="online">オンライン決済（奢り・セミナー等）</option>
@@ -136,6 +145,8 @@ tr.r-ng{background:#fdf6f4}
           </select>
         </label>
         <button class="btn bp" id="btn-reload">🔄 更新</button>
+        <button class="btn bs" id="btn-cal" title="月ごとのカレンダーで日別の決済額を表示">📅 カレンダー</button>
+        <a class="btn bs" href="admin_sales_payouts.html" style="text-decoration:none" title="Stripe の入金（振込）と売上の照合">🏦 売上と入金</a>
  <button class="btn bs" id="btn-hide-selected" style="display:none" title="チェックした失敗・中止のログをまとめて非表示（対象来場の紐づけも解除）">🙈 選択を非表示</button>
         <button class="btn bs" id="btn-show-hidden" title="非表示にした失敗・中止のログも含めて全件表示します">👁 非表示も表示</button>
         <button class="btn bp" id="btn-add" title="WisePad単独で決済した分を手入力して来場に紐づけ">＋ 手入力で追加</button>
@@ -145,7 +156,19 @@ tr.r-ng{background:#fdf6f4}
       <div class="summary" id="summary" style="display:none"></div>
     </div>
 
-    <div class="card">
+    <div class="card" id="cal-card" style="display:none">
+      <div style="display:flex;align-items:center;gap:10px;margin-bottom:10px">
+        <button class="btn bs sm" id="cal-prev">‹ 前月</button>
+        <b id="cal-title" style="font-size:16px"></b>
+        <button class="btn bs sm" id="cal-next">翌月 ›</button>
+        <span id="cal-sum" style="margin-left:auto;font-size:13px;color:var(--ink2)"></span>
+      </div>
+      <div id="cal-grid"></div>
+      <div style="font-size:11px;color:var(--ink3);margin-top:6px">成功・支払済みの決済のみ集計（店頭＝WisePad 3／OL＝オンライン奢り・セミナー等／サブスク）。日付をクリックするとその日の全件一覧を表示します。</div>
+    </div>
+
+    <div class="card" id="list-card">
+      <div id="day-filter-chip" style="display:none;margin-bottom:8px"></div>
       <div class="tw"><table id="tbl">
         <thead><tr id="thead-row">
           <th></th><th>日時</th><th>状態</th><th>経路</th><th style="text-align:right">金額</th>
@@ -356,7 +379,94 @@ async function loadVisitBills(){
 }
 function billOf(r){ var vk=r.visitKeys||[]; if(!vk.length) return null; var s=0; for(var i=0;i<vk.length;i++){ if(visitAmt[vk[i]]===undefined) return null; s+=visitAmt[vk[i]]; } return s; }
 var focusVisit=(new URLSearchParams(location.search)).get("visit")||"";
-function load(){ var k=gv("f-kind"); if(k==="sub") loadSub(); else if(k==="online") loadOnline(); else loadStore(); }
+// ── 全件（店頭・オンライン・サブスク）／カレンダー ──
+var KIND_L={store:'💳 店頭',online:'🌐 OL',sub:'🔁 サブスク'};
+var dayFilter=null; // 'YYYY-MM-DD'
+function rangeSince(){ var range=gv("f-range"); if(range==="all") return null; var days=(range==="today"?0:parseInt(range,10)); var d=new Date(); d.setHours(0,0,0,0); d.setDate(d.getDate()-days); return d; }
+// 3系統を取得して共通の形にそろえる（since〜until）
+async function fetchUnified(since, until){
+  var q=db.collection("terminalPayments").orderBy("createdAt","desc");
+  if(since) q=q.where("createdAt",">=",firebase.firestore.Timestamp.fromDate(since));
+  if(until) q=q.where("createdAt","<",firebase.firestore.Timestamp.fromDate(until));
+  var payload={}; if(since) payload.sinceSec=Math.floor(since.getTime()/1000);
+  var res=await Promise.all([
+    q.limit(1000).get(),
+    fbFunctions.httpsCallable("onlinePayments")(payload).catch(function(e){ return {data:{rows:[],error:e.message}}; }),
+    fbFunctions.httpsCallable("subscriptionPayments")(Object.assign({limit:100},payload)).catch(function(e){ return {data:{rows:[],error:e.message}}; })
+  ]);
+  var out=[];
+  res[0].docs.forEach(function(d){ var r=d.data(); if(r.hidden) return; var ms=r.createdAt&&r.createdAt.toDate?r.createdAt.toDate().getTime():0;
+    out.push({kind:'store',ms:ms,amount:Number(r.amount)||0,ok:r.status==="succeeded",status:r.status,who:'',title:(r.source==='app'?'端末手入力':'会計画面')+(r.visitKeys&&r.visitKeys.length?'（来場 '+r.visitKeys.join(', ')+'）':''),ref:r}); });
+  (res[1].data.rows||[]).forEach(function(r){ out.push({kind:'online',ms:(r.created||0)*1000,amount:Number(r.amount)||0,ok:!r.refunded,status:r.refunded?'refunded':'paid',who:r.memberId?memberName(r.memberId):(r.customerName||''),title:(ONLINE_TYPE[r.type]||ONLINE_TYPE.other)+' '+(r.title||''),ref:r}); });
+  (res[2].data.rows||[]).forEach(function(r){ out.push({kind:'sub',ms:(r.created||0)*1000,amount:Number(r.amount)||0,ok:true,status:'paid',who:memberByCustomer(r.customerId)||r.customerName||r.customerEmail||'',title:'サブスク '+planName(r.priceId),ref:r}); });
+  if(until) out=out.filter(function(x){ return x.ms<until.getTime(); });
+  out.sort(function(a,b){return b.ms-a.ms;});
+  return out;
+}
+function ymdOf(ms){ var d=new Date(ms); return d.getFullYear()+"-"+pad2(d.getMonth()+1)+"-"+pad2(d.getDate()); }
+async function loadUnified(){
+  g("thead-row").innerHTML=THEAD_ALL;
+  g("rows").innerHTML="<tr><td colspan='6' class='ec'>取得中…</td></tr>"; g("summary").style.display="none";
+  try{
+    var since=rangeSince(), until=null;
+    if(dayFilter){ var p=dayFilter.split("-"); since=new Date(+p[0],+p[1]-1,+p[2]); until=new Date(+p[0],+p[1]-1,+p[2]+1); }
+    allRows=await fetchUnified(since,until);
+    render();
+  }catch(e){ g("rows").innerHTML="<tr><td colspan='6' class='ec'>取得失敗: "+esc(e.message)+"</td></tr>"; }
+}
+var THEAD_ALL="<th>日時</th><th>種別</th><th>会員</th><th>内容</th><th style='text-align:right'>金額</th><th>状態</th>";
+function renderUnified(){
+  var rows=allRows, tot=0, by={};
+  rows.forEach(function(r){ if(!r.ok) return; tot+=r.amount; by[r.kind]=(by[r.kind]||0)+r.amount; });
+  g("summary").style.display="flex";
+  g("summary").innerHTML="<div class='it'><span class='lb'>件数</span><b>"+rows.length+"件</b></div><div class='it'><span class='lb'>成功・支払済 合計</span><b>¥"+tot.toLocaleString()+"</b></div>"
+    +['store','online','sub'].map(function(k){ return "<div class='it'><span class='lb'>"+KIND_L[k]+"</span><b>¥"+(by[k]||0).toLocaleString()+"</b></div>"; }).join("");
+  var chip=g("day-filter-chip");
+  if(dayFilter){ chip.style.display="block"; chip.innerHTML="<span class='badge' style='background:#fff3c4;color:#6d5310;font-size:12px'>📅 "+esc(dayFilter.replace(/-/g,'/'))+" のみ表示</span> <button class='btn bs sm' id='clear-day'>× 解除</button>"; g("clear-day").onclick=function(){ dayFilter=null; load(); }; }
+  else chip.style.display="none";
+  if(!rows.length){ g("rows").innerHTML="<tr><td colspan='6' class='ec'>該当する決済がありません</td></tr>"; return; }
+  var STL={succeeded:"<span class='badge b-ok'>成功</span>",paid:"<span class='badge b-ok'>支払済</span>",refunded:"<span class='badge' style='background:#f3d9d4;color:#8c2818'>返金</span>",failed:"<span class='badge b-ng'>失敗</span>",canceled:"<span class='badge'>中止</span>"};
+  g("rows").innerHTML=rows.map(function(r){
+    return "<tr"+(r.ok?"":" style='opacity:.6'")+"><td class='mono'>"+esc(fmtUnix(Math.floor(r.ms/1000)))+"</td><td>"+KIND_L[r.kind]+"</td><td><b>"+esc(r.who||'')+"</b></td><td>"+esc(r.title||'')+"</td><td class='amt'>¥"+r.amount.toLocaleString()+"</td><td>"+(STL[r.status]||esc(r.status||''))+"</td></tr>";
+  }).join("");
+}
+// カレンダー
+var calYM=(function(){ var d=new Date(); return {y:d.getFullYear(),m:d.getMonth()}; })();
+var calOn=false;
+g("btn-cal").addEventListener("click",function(){ calOn=!calOn; g("cal-card").style.display=calOn?"":"none"; g("list-card").style.display=calOn?"none":""; g("btn-cal").textContent=calOn?"📋 一覧":"📅 カレンダー"; if(calOn) loadCal(); });
+g("cal-prev").addEventListener("click",function(){ calYM.m--; if(calYM.m<0){calYM.m=11;calYM.y--;} loadCal(); });
+g("cal-next").addEventListener("click",function(){ calYM.m++; if(calYM.m>11){calYM.m=0;calYM.y++;} loadCal(); });
+async function loadCal(){
+  g("cal-title").textContent=calYM.y+"年"+(calYM.m+1)+"月";
+  g("cal-grid").innerHTML="<div class='ec'>取得中…</div>"; g("cal-sum").textContent="";
+  var since=new Date(calYM.y,calYM.m,1), until=new Date(calYM.y,calYM.m+1,1);
+  try{
+    var rows=await fetchUnified(since,until), byDay={}, mt={store:0,online:0,sub:0};
+    rows.forEach(function(r){ if(!r.ok) return; var k=ymdOf(r.ms); var o=byDay[k]||(byDay[k]={store:0,online:0,sub:0,n:0}); o[r.kind]+=r.amount; o.n++; mt[r.kind]+=r.amount; });
+    var first=since.getDay(), days=new Date(calYM.y,calYM.m+1,0).getDate();
+    var h="<div class='calg'>"+["日","月","火","水","木","金","土"].map(function(w){return "<div class='calh'>"+w+"</div>";}).join("");
+    for(var i=0;i<first;i++) h+="<div class='cald empty'></div>";
+    for(var d=1;d<=days;d++){
+      var key=calYM.y+"-"+pad2(calYM.m+1)+"-"+pad2(d), o=byDay[key];
+      var tot=o?(o.store+o.online+o.sub):0;
+      h+="<div class='cald' data-day='"+key+"'><div class='dn'>"+d+"</div>"
+        +(o?("<div class='tot'>¥"+tot.toLocaleString()+"</div>"
+          +(o.store?"<div class='k'>店頭 ¥"+o.store.toLocaleString()+"</div>":"")
+          +(o.online?"<div class='k'>OL ¥"+o.online.toLocaleString()+"</div>":"")
+          +(o.sub?"<div class='k'>サブスク ¥"+o.sub.toLocaleString()+"</div>":"")):"")
+        +"</div>";
+    }
+    h+="</div>";
+    g("cal-grid").innerHTML=h;
+    var mtot=mt.store+mt.online+mt.sub;
+    g("cal-sum").innerHTML="月計 <b>¥"+mtot.toLocaleString()+"</b>（店頭 ¥"+mt.store.toLocaleString()+" ／ OL ¥"+mt.online.toLocaleString()+" ／ サブスク ¥"+mt.sub.toLocaleString()+"）";
+    [].forEach.call(g("cal-grid").querySelectorAll("[data-day]"),function(c){ c.addEventListener("click",function(){
+      dayFilter=c.getAttribute("data-day"); g("f-kind").value="all"; g("lbl-status").style.display="none"; g("btn-show-hidden").style.display="none";
+      calOn=false; g("cal-card").style.display="none"; g("list-card").style.display=""; g("btn-cal").textContent="📅 カレンダー"; load();
+    }); });
+  }catch(e){ g("cal-grid").innerHTML="<div class='ec'>取得失敗: "+esc(e.message)+"</div>"; }
+}
+function load(){ var k=gv("f-kind"); if(k!=="all") dayFilter=null; if(k==="all") loadUnified(); else if(k==="sub") loadSub(); else if(k==="online") loadOnline(); else loadStore(); }
 // オンライン決済（サイトからの単発カード決済: オンライン奢り・セミナー等）は Stripe から都度取得
 async function loadOnline(){
   g("thead-row").innerHTML=THEAD_ONLINE;
@@ -455,6 +565,7 @@ var THEAD_SUB="<th>日時</th><th>会員</th><th>プラン</th><th style='text-a
 function render(){
   if(gv("f-kind")==="sub"){ g("thead-row").innerHTML=THEAD_SUB; renderSub(); }
   else if(gv("f-kind")==="online"){ g("thead-row").innerHTML=THEAD_ONLINE; renderOnline(); }
+  else if(gv("f-kind")==="all"){ g("thead-row").innerHTML=THEAD_ALL; renderUnified(); }
   else { g("thead-row").innerHTML=THEAD_STORE; renderStore(); }
 }
 
