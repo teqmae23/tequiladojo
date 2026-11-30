@@ -94,10 +94,16 @@ button{cursor:pointer;font-family:var(--sans)}
     <div class="tabs">
       <button class="tab on" id="tab-pending" onclick="setTab('pending')">承認待ち<span class="b" id="pend-badge" style="display:none">0</span></button>
       <button class="tab" id="tab-records" onclick="setTab('records')">奢り実績</button>
+      <button class="tab" id="tab-unpaid" onclick="setTab('unpaid')">未決済<span class="b" id="unpaid-badge" style="display:none;background:#999">0</span></button>
     </div>
 
     <div id="view-pending">
       <div id="pending-list"><div class="ec">読み込み中...</div></div>
+    </div>
+
+    <div id="view-unpaid" style="display:none">
+      <div style="font-size:12px;color:var(--ink3);margin:0 0 10px;line-height:1.6">決済画面を開いたまま支払いが完了していない奢りです（売上・奢り実績には含めません）。「🔍 Stripeで状態を確認」で失敗の理由を調べられます。Stripe 上で支払い済みだった場合は自動で承認待ちに戻します。</div>
+      <div id="unpaid-list"><div class="ec">読み込み中...</div></div>
     </div>
 
     <div id="view-records" style="display:none">
@@ -131,7 +137,7 @@ function toast(m,t){var d=document.createElement("div");d.className="toast"+(t?"
 function tsStr(ts){ try{ var d=ts&&ts.toDate?ts.toDate():null; if(!d)return""; var p=function(n){return String(n).padStart(2,"0");}; return (d.getFullYear())+"/"+p(d.getMonth()+1)+"/"+p(d.getDate())+" "+p(d.getHours())+":"+p(d.getMinutes()); }catch(e){ return ""; } }
 
 var allTreats=[], curTab='pending', recFilter='';
-function stLabel(s){ return {created:'決済前',paid:'承認待ち',approved:'承認済（飲む待ち）',drinking:'提供準備中（未提供）',served:'提供済み',cancelled:'キャンセル'}[s]||s; }
+function stLabel(s){ return {created:'未決済',paid:'承認待ち',approved:'承認済（飲む待ち）',drinking:'提供準備中（未提供）',served:'提供済み',cancelled:'キャンセル'}[s]||s; }
 function tsMs(t){ return (t.createdAt&&t.createdAt.seconds)?t.createdAt.seconds:0; }
 var bdById={}; // bottleData: id -> doc（Es名解決用）
 function treatName(t){
@@ -171,8 +177,10 @@ function setTab(tab){
   curTab=tab;
   g('tab-pending').classList.toggle('on',tab==='pending');
   g('tab-records').classList.toggle('on',tab==='records');
+  g('tab-unpaid').classList.toggle('on',tab==='unpaid');
   g('view-pending').style.display=tab==='pending'?'block':'none';
   g('view-records').style.display=tab==='records'?'block':'none';
+  g('view-unpaid').style.display=tab==='unpaid'?'block':'none';
   render();
 }
 function setRecFilter(st){ recFilter=st; [].forEach.call(g('rec-filters').children,function(c){ c.classList.toggle('on',c.dataset.st===st); }); render(); }
@@ -187,6 +195,10 @@ function cardHtml(t, withActions){
   if(withActions && t.status==='paid'){
     acts='<div class="c-acts"><button class="btn-ok" onclick="approve(\''+esc(t.treatId)+'\',this)">承認する</button>'
       +'<button class="btn-cancel" onclick="cancel(\''+esc(t.treatId)+'\',this)">キャンセル（返金）</button></div>';
+  } else if(withActions==='unpaid' && t.status==='created'){
+    acts='<div class="c-acts"><button class="btn-ok" onclick="checkPay(\''+esc(t.treatId)+'\',this)">🔍 Stripeで状態を確認</button>'
+      +'<button class="btn-cancel" onclick="cancel(\''+esc(t.treatId)+'\',this)">取消（キャンセル）</button></div>'
+      +'<div class="c-sub" id="pay-'+esc(t.treatId)+'" style="white-space:pre-wrap"></div>';
   } else if(withActions && t.status==='approved'){
     // 承認済 → 「飲む」で注文(未提供)作成・売上計上。受取会員の来場中が必要。
     acts='<div class="c-acts"><button class="btn-ok" onclick="drink(\''+esc(t.treatId)+'\',this)">🥃 飲む（提供へ）</button>'
@@ -200,6 +212,8 @@ function cardHtml(t, withActions){
 }
 // ── 日付ごとのツリー表示（明細は「〇 → 〇」だけ。クリックで内容を展開） ──
 var openDates={}, openItems={}, _dateInit={};
+// 支払いが完了していない奢り（決済前のまま／支払いがないまま取消）
+function isUnpaid(t){ return t.status==='created' || (t.status==='cancelled' && !t.paidAt && !t.paymentIntentId && !t.amountPaid); }
 var ST_DOT={created:'#bbb',paid:'#e0952a',approved:'#7a5fc6',drinking:'#2e9a5c',served:'#2f7fc4',cancelled:'#c2594a'};
 function treatDate(t){
   var ts=t.createdAt; var d=ts&&ts.toDate?ts.toDate():null; if(!d) return '日付不明';
@@ -239,8 +253,15 @@ function render(){
   var pb=g('pend-badge'); if(pb){ pb.style.display=pend.length?'inline-block':'none'; pb.textContent=pend.length; }
   if(curTab==='pending'){
     g('pending-list').innerHTML=pend.length?treeHtml(pend.slice().sort(function(a,b){return tsMs(b)-tsMs(a);}),true,'p'):'<div class="ec">承認待ちの奢りはありません</div>';
-  }else{
-    var list=allTreats.slice().sort(function(a,b){return tsMs(b)-tsMs(a);});
+  }
+  // 未決済（決済前 created のまま／未決済のまま取消したもの）は実績から外し、未決済タブにだけ出す
+  var unpaid=allTreats.filter(isUnpaid).sort(function(a,b){return tsMs(b)-tsMs(a);});
+  var nOpen=unpaid.filter(function(t){return t.status==='created';}).length;
+  var ub=g('unpaid-badge'); if(ub){ ub.style.display=nOpen?'inline-block':'none'; ub.textContent=nOpen; }
+  if(curTab==='unpaid'){
+    g('unpaid-list').innerHTML=unpaid.length?treeHtml(unpaid,'unpaid','u'):'<div class="ec">未決済の奢りはありません</div>';
+  }else if(curTab==='records'){
+    var list=allTreats.filter(function(t){return !isUnpaid(t);}).sort(function(a,b){return tsMs(b)-tsMs(a);});
     if(recFilter) list=list.filter(function(t){return t.status===recFilter;});
     g('records-list').innerHTML=list.length?treeHtml(list,false,'r'):'<div class="ec">該当する奢りはありません</div>';
   }
@@ -255,6 +276,23 @@ async function drink(id,btn){
   btn.disabled=true; btn.textContent='処理中…';
   try{ await fnsC.httpsCallable('drinkOnlineTreat')({treatId:id}); toast('提供手続き完了。注文（未提供）に登録しました。'); }
   catch(e){ toast('「飲む」にできません: '+((e&&e.message)||e),'err'); btn.disabled=false; btn.textContent='🥃 飲む（提供へ）'; }
+}
+// 未決済の理由を Stripe に問い合わせる（Cloud Functions: treatPaymentStatus）
+async function checkPay(id,btn){
+  var box=g('pay-'+id); btn.disabled=true; var prev=btn.textContent; btn.textContent='確認中…';
+  try{
+    var res=await fnsC.httpsCallable('treatPaymentStatus')({treatIds:[id]});
+    var r=(res.data&&res.data.results&&res.data.results[0])||{};
+    var lines=[];
+    if(r.error) lines.push('エラー: '+r.error);
+    if(r.summary) lines.push('▶ '+r.summary);
+    if(r.session) lines.push('決済画面: '+r.session.status+' ／ 支払: '+r.session.payment_status);
+    if(r.paymentIntent){ lines.push('PaymentIntent: '+r.paymentIntent.status+(r.paymentIntent.lastError?(' ／ エラー: '+[r.paymentIntent.lastError.code,r.paymentIntent.lastError.decline_code].filter(Boolean).join(' / ')):'')); }
+    if(r.charge){ var c=r.charge; lines.push('カード: '+[c.card.brand,c.card.last4?('****'+c.card.last4):'',c.card.country,c.card.three_d_secure?('3DS '+c.card.three_d_secure):''].filter(Boolean).join(' ')+' ／ 結果: '+[c.outcome.type,c.outcome.reason,c.outcome.seller_message].filter(Boolean).join(' / ')); }
+    if(box) box.textContent=lines.join('\n');
+    if(r.recovered) toast('Stripe 上は支払い済みでした。承認待ちに戻しました。');
+  }catch(e){ if(box) box.textContent='確認できませんでした: '+((e&&e.message)||e); }
+  finally{ btn.disabled=false; btn.textContent=prev; }
 }
 async function cancel(id,btn){
   if(!confirm('この奢りをキャンセルしますか？（決済済みは返金されます）')) return;

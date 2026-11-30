@@ -2649,6 +2649,75 @@ exports.createTreatCheckout = functions
     return { url: session.url, treatId };
   });
 
+// 未決済（created のまま）の奢りについて、Stripe 側の状態と失敗理由を調べる（スタッフ用）。
+// Checkout セッション → PaymentIntent → 最新の Charge の順に辿り、拒否コード・3Dセキュア等の理由を返す。
+// Stripe 上は支払い済みなのに Webhook を取りこぼして created のままのものは、paid に復旧する。
+exports.treatPaymentStatus = functions
+  .runWith({ secrets: ['STRIPE_SECRET_KEY'] })
+  .https.onCall(async (data, context) => {
+    if (!context.auth || (context.auth.token.role !== 'owner' && context.auth.token.role !== 'staff')) {
+      throw new functions.https.HttpsError('permission-denied', 'スタッフ権限が必要です');
+    }
+    const ids = (Array.isArray(data && data.treatIds) ? data.treatIds : [data && data.treatId]).filter(Boolean).slice(0, 20).map(String);
+    const stripe = require('stripe')(stripeSecretKey.value());
+    const out = [];
+    for (const treatId of ids) {
+      const r = { treatId };
+      try {
+        const tref = db.collection('onlineTreats').doc(treatId);
+        const tsnap = await tref.get();
+        if (!tsnap.exists) { r.error = '奢りが見つかりません'; out.push(r); continue; }
+        const t = tsnap.data();
+        r.status = t.status;
+        if (!t.stripeSessionId) { r.summary = '決済画面（Stripe Checkout）が作成されていません。決済開始時にエラーになった可能性があります。'; out.push(r); continue; }
+        const ss = await stripe.checkout.sessions.retrieve(t.stripeSessionId, { expand: ['payment_intent', 'payment_intent.latest_charge'] });
+        r.session = { status: ss.status, payment_status: ss.payment_status, expires_at: ss.expires_at || null, created: ss.created || null };
+        const pi = ss.payment_intent && typeof ss.payment_intent === 'object' ? ss.payment_intent : null;
+        if (pi) {
+          const le = pi.last_payment_error || null;
+          r.paymentIntent = {
+            id: pi.id, status: pi.status,
+            lastError: le ? { type: le.type || null, code: le.code || null, decline_code: le.decline_code || null, message: le.message || null } : null,
+          };
+          const ch = pi.latest_charge && typeof pi.latest_charge === 'object' ? pi.latest_charge : null;
+          if (ch) {
+            const oc = ch.outcome || {};
+            const pmc = (ch.payment_method_details && ch.payment_method_details.card) || {};
+            r.charge = {
+              status: ch.status, failure_code: ch.failure_code || null, failure_message: ch.failure_message || null,
+              outcome: { network_status: oc.network_status || null, reason: oc.reason || null, seller_message: oc.seller_message || null, type: oc.type || null, risk_level: oc.risk_level || null },
+              card: { brand: pmc.brand || null, last4: pmc.last4 || null, country: pmc.country || null, three_d_secure: (pmc.three_d_secure && pmc.three_d_secure.result) || null },
+            };
+          }
+        }
+        // 要約（日本語）
+        if (ss.payment_status === 'paid') {
+          r.summary = 'Stripe 上は支払い済みです（決済完了の通知を取りこぼしていました）。承認待ちに復旧しました。';
+          if (t.status === 'created') {
+            await tref.update({ status: 'paid', paymentIntentId: pi ? pi.id : (ss.payment_intent || null), amountPaid: ss.amount_total || null, paidAt: admin.firestore.FieldValue.serverTimestamp(), recoveredByStatusCheck: true });
+            r.recovered = true;
+          }
+        } else if (!pi) {
+          r.summary = (ss.status === 'expired' ? '決済画面の有効期限切れ。' : '決済画面は開かれたままです。') + 'カード情報の送信（支払いボタン）まで進んでいません（途中で閉じた・戻った等）。';
+        } else {
+          const le = r.paymentIntent.lastError, ch = r.charge;
+          const parts = [];
+          if (pi.status === 'requires_action') parts.push('3Dセキュア（本人認証）の途中で止まっています。');
+          if (le && le.code === 'payment_intent_authentication_failure') parts.push('3Dセキュア（本人認証）に失敗しました。');
+          if (le && le.decline_code) parts.push('カード会社の拒否（' + le.decline_code + '）。');
+          if (ch && ch.outcome && ch.outcome.type === 'blocked') parts.push('Stripe の不正検知（Radar）でブロックされました（' + (ch.outcome.reason || '') + '）。');
+          if (le && le.message) parts.push('Stripe のメッセージ: ' + le.message);
+          if (!parts.length) parts.push('支払いは未完了です（PaymentIntent: ' + pi.status + '）。');
+          r.summary = parts.join(' ');
+        }
+      } catch (e) {
+        r.error = String(e && e.message ? e.message : e).slice(0, 300);
+      }
+      out.push(r);
+    }
+    return { ok: true, results: out };
+  });
+
 // スタッフが奢りを承認（承認済）。この時点では注文を作らない。
 // 実際の提供（注文＝未提供）と売上計上は drinkOnlineTreat（奢り管理の「飲む」）で行う。
 exports.approveOnlineTreat = functions
