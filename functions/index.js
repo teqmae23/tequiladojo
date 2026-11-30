@@ -2084,9 +2084,34 @@ exports.stripePayoutDetail = functions
           description: t.description || (chargeSrc && chargeSrc.description) || '',
           cardBrand: card.brand || null, cardLast4: card.last4 || null,
           paymentIntentId: (chargeSrc && chargeSrc.payment_intent) || null,
+          customerId: (chargeSrc && (typeof chargeSrc.customer === 'string' ? chargeSrc.customer : (chargeSrc.customer && chargeSrc.customer.id))) || null,
+          mdMemberId: (chargeSrc && chargeSrc.metadata && chargeSrc.metadata.memberId) || null,
+          receiptUrl: (chargeSrc && chargeSrc.receipt_url) || null,
         });
       });
       rows.sort((a, b) => (a.created || 0) - (b.created || 0));
+      // 顧客（会員ID・ニックネーム）を解決: ①Stripe顧客ID→members.stripeCustomerId ②店頭決済→terminalPayments→来場→会員 ③metadata.memberId
+      const memByDoc = {}, memByCust = {}, memByDisp = {};
+      const pick = (d) => ({ docId: d.id, memberId: String((d.data() || {}).memberId || d.id), nickname: (d.data() || {}).nickname || (d.data() || {}).name || '' });
+      const chunk = (a) => { const o = []; for (let i = 0; i < a.length; i += 30) o.push(a.slice(i, i + 30)); return o; };
+      const custs = [...new Set(rows.map((r) => r.customerId).filter(Boolean))];
+      for (const c of chunk(custs)) { const sn = await db.collection('members').where('stripeCustomerId', 'in', c).get(); sn.forEach((d) => { memByCust[d.data().stripeCustomerId] = pick(d); }); }
+      const pis = [...new Set(rows.filter((r) => r.category === 'store' && r.paymentIntentId).map((r) => r.paymentIntentId))];
+      const piVisit = {};
+      for (const c of chunk(pis)) { const sn = await db.collection('terminalPayments').where('paymentIntentId', 'in', c).get(); sn.forEach((d) => { const vk = (d.data().visitKeys || [])[0]; if (vk) piVisit[d.data().paymentIntentId] = vk; }); }
+      const vks = [...new Set(Object.values(piVisit))], visitMem = {};
+      for (const c of chunk(vks)) { const sn = await db.collection('visits').where(admin.firestore.FieldPath.documentId(), 'in', c).get(); sn.forEach((d) => { if (d.data().memberId) visitMem[d.id] = d.data().memberId; }); }
+      const docIds = [...new Set(Object.values(visitMem).concat(rows.map((r) => r.mdMemberId).filter(Boolean)))];
+      for (const c of chunk(docIds)) { const sn = await db.collection('members').where(admin.firestore.FieldPath.documentId(), 'in', c).get(); sn.forEach((d) => { memByDoc[d.id] = pick(d); }); }
+      const disps = rows.map((r) => r.mdMemberId).filter((x) => x && !memByDoc[x]);
+      for (const c of chunk([...new Set(disps)])) { const sn = await db.collection('members').where('memberId', 'in', c).get(); sn.forEach((d) => { memByDisp[String(d.data().memberId)] = pick(d); }); }
+      rows.forEach((r) => {
+        const m = (r.customerId && memByCust[r.customerId])
+          || (r.paymentIntentId && piVisit[r.paymentIntentId] && memByDoc[visitMem[piVisit[r.paymentIntentId]]])
+          || (r.mdMemberId && (memByDoc[r.mdMemberId] || memByDisp[r.mdMemberId])) || null;
+        if (m) { r.memberId = m.memberId; r.nickname = m.nickname; }
+        if (r.paymentIntentId && piVisit[r.paymentIntentId]) r.visitKey = piVisit[r.paymentIntentId];
+      });
       return { rows, totals };
     } catch (e) {
       throw new functions.https.HttpsError('internal', '入金明細の取得エラー: ' + ((e && e.message) ? e.message : String(e)));
