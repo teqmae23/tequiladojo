@@ -89,6 +89,7 @@ th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line);font-
 .pv-tags{display:flex;gap:6px;flex-wrap:wrap;margin-top:20px}
 .pv-tags span{font-size:12px;background:#f6f1e6;color:var(--gold-l);padding:3px 11px;border-radius:12px;font-weight:600}
 .pv-src{margin-top:20px;padding-top:16px;border-top:1px solid var(--line);font-size:13px;word-break:break-all}
+.sim-badge.gray{background:#b5ada0}
 .sim-badge{display:inline-block;background:#e8862e;color:#fff;font-size:11px;font-weight:700;padding:1px 6px;border-radius:4px;margin-right:6px;vertical-align:middle;cursor:pointer;border:none;font-family:var(--sans)}
 .dup-badge{display:inline-block;background:#c0453a;color:#fff;font-size:11px;font-weight:700;padding:1px 6px;border-radius:4px;margin-right:6px;vertical-align:middle}
 th{font-size:12px;color:var(--ink3);font-weight:600;letter-spacing:.04em;white-space:nowrap}
@@ -512,7 +513,8 @@ Array.prototype.forEach.call(document.querySelectorAll('.tab'),function(t){
 // 連携状態の判定（newsLinked未設定の旧データは newsDocId の有無で判定）
 // HOTマーク: オンにしてから7日経過で自動的にオフ扱い（再度オンにすると、その時点から7日）
 var HOT_DAYS=7;
-function hotSince(a){ var t=Date.parse((a&&(a.hotAt||a.updatedAt))||''); return isNaN(t)?0:t; }
+// HOTの起点はオンにした時刻（hotAt）だけ。updatedAt を使うと、公開/非公開の切替など別の更新で7日がリセットされ、期限切れのHOTが復活してしまう
+function hotSince(a){ var t=Date.parse((a&&a.hotAt)||''); return isNaN(t)?0:t; }
 function isHot(a){ return !!(a&&a.hot) && (Date.now()-hotSince(a)) < HOT_DAYS*864e5; }
 function isLinked(a){ return (a && a.newsLinked!==undefined) ? !!a.newsLinked : !!(a && a.newsDocId); }
 
@@ -599,7 +601,9 @@ function renderList(){
     var _u=normUrl(a.sourceUrl);
     var dup=(_u&&urlCounts[_u]>1)?'<span class="dup-badge" title="同じソースURLの記事が複数あります">重複</span>':'';
     var _sm=simMap[a.id];
-    if(_sm&&_sm.length) dup+='<button class="sim-badge" data-sim="'+esc(_sm[0].id)+'" title="内容が似ている既存記事（クリックでプレビュー）:\n'+esc(_sm.map(function(x){ return '・'+x.title+'（類似度 '+Math.round(x.score*100)+'%）'; }).join('\n'))+'">類似</button>';
+    // 当該記事と類似記事のうち公開中が1件以下なら（会員から見て重複にならない）グレー
+    var _pubN=_sm&&_sm.length?((a.published?1:0)+_sm.filter(function(x){ var o=articles.filter(function(z){return z.id===x.id;})[0]; return o&&o.published; }).length):0;
+    if(_sm&&_sm.length) dup+='<button class="sim-badge'+(_pubN<=1?' gray':'')+'" data-sim="'+esc(_sm[0].id)+'" title="内容が似ている既存記事（クリックでプレビュー）:\n'+esc(_sm.map(function(x){ var o=articles.filter(function(z){return z.id===x.id;})[0]; return '・'+x.title+'（類似度 '+Math.round(x.score*100)+'%・'+(o&&o.published?'公開中':'非公開')+'）'; }).join('\n'))+(_pubN<=1?'\n※公開中は1件以下':'')+'">類似</button>';
     var tip=((a.sourceName?'出典: '+a.sourceName+'　':'')+(a.tags||[]).map(function(t){return '#'+t;}).join(' ')).trim();
     return '<tr>'
       +'<td><div class="tcell pv" data-preview="'+a.id+'"'+(tip?' title="'+esc(tip)+'（クリックでプレビュー）"':' title="クリックでプレビュー"')+'>'+dup+(isHot(a)?'<span class="hotbadge">HOT</span>':'')+esc(a.titleJa||a.title||'(無題)')+ai+'</div></td>'
