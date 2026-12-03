@@ -89,6 +89,7 @@ th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line);font-
 .pv-tags{display:flex;gap:6px;flex-wrap:wrap;margin-top:20px}
 .pv-tags span{font-size:12px;background:#f6f1e6;color:var(--gold-l);padding:3px 11px;border-radius:12px;font-weight:600}
 .pv-src{margin-top:20px;padding-top:16px;border-top:1px solid var(--line);font-size:13px;word-break:break-all}
+.sim-badge{display:inline-block;background:#e8862e;color:#fff;font-size:11px;font-weight:700;padding:1px 6px;border-radius:4px;margin-right:6px;vertical-align:middle;cursor:pointer;border:none;font-family:var(--sans)}
 .dup-badge{display:inline-block;background:#c0453a;color:#fff;font-size:11px;font-weight:700;padding:1px 6px;border-radius:4px;margin-right:6px;vertical-align:middle}
 th{font-size:12px;color:var(--ink3);font-weight:600;letter-spacing:.04em;white-space:nowrap}
 th.sortable{cursor:pointer;user-select:none}
@@ -196,6 +197,7 @@ button.st:hover,button.lnktgl:hover{filter:brightness(1.15)}
           <option value="">すべての状態</option>
           <option value="pub">公開中</option>
           <option value="draft">非公開</option>
+          <option value="similar">類似ありのみ</option>
         </select>
         <select id="fregion" class="w-auto" title="国内／海外"><option value="">国内・海外すべて</option><option value="domestic">国内</option><option value="overseas">海外</option></select>
         <select id="ftag" class="w-auto"><option value="">すべてのタグ</option></select>
@@ -490,6 +492,7 @@ function loadAll(){
       config.lastAutoRun=c.lastAutoRun||null;
     }
     articles=res[1].docs.map(function(d){return Object.assign({id:d.id},d.data());});
+    computeSimilar();
     if(!config.tagMaster) config.tagMaster=config.keywords.slice();
     if(!config.tagAliases) config.tagAliases={};
     renderSettings(); renderCollectKw(); renderTagFilter(); renderList(); renderTagManager();
@@ -542,12 +545,36 @@ function cmp(a,b){
   va=Date.parse(a[k]||'')||0; vb=Date.parse(b[k]||'')||0;
   return (va-vb)*(sortDir==='asc'?1:-1);
 }
+// ── 類似記事の検出 ──
+// タイトル（和訳・原題）と要約を文字の2-gramで比べ、似ている既存記事（自分より前に作られた記事）があれば「類似」マークを付ける。
+var simMap={};
+function _simNorm(t){ return String(t||'').toLowerCase().replace(/<[^>]+>/g,' ').replace(/[\s　、。，．・「」『』（）()［］\[\]【】!！?？:：;；"'“”‘’\-–—~〜|／/]+/g,''); }
+function _bigrams(t){ var n=_simNorm(t), m={}, c=0; for(var i=0;i<n.length-1;i++){ var g2=n.substr(i,2); m[g2]=(m[g2]||0)+1; c++; } return {m:m,c:c}; }
+function _dice(a,b){ if(!a.c||!b.c) return 0; var inter=0; for(var k in a.m){ if(b.m[k]) inter+=Math.min(a.m[k],b.m[k]); } return 2*inter/(a.c+b.c); }
+var SIM_THRESHOLD=0.45;
+function computeSimilar(){
+  simMap={};
+  var feats=articles.map(function(a){ return {a:a, tj:_bigrams(a.titleJa), to:_bigrams(a.title), sm:_bigrams(a.summaryJa), t:Date.parse(a.createdAt||a.publishedAt||'')||0}; });
+  feats.forEach(function(x){
+    var list=[];
+    feats.forEach(function(y){
+      if(x===y) return;
+      if(y.t>x.t || (y.t===x.t && y.a.id>x.a.id)) return; // 自分より前（既存）の記事とだけ比べる
+      var st=Math.max(_dice(x.tj,y.tj), _dice(x.to,y.to), _dice(x.tj,y.to)*0.9, _dice(x.to,y.tj)*0.9);
+      var ss=_dice(x.sm,y.sm);
+      var score=Math.max(st, ss*0.9, st*0.6+ss*0.4);
+      if(score>=SIM_THRESHOLD) list.push({id:y.a.id,title:y.a.titleJa||y.a.title||'(無題)',score:score});
+    });
+    if(list.length){ list.sort(function(p,q){return q.score-p.score;}); simMap[x.a.id]=list.slice(0,5); }
+  });
+}
 function renderList(){
   var q=(g('srch').value||'').toLowerCase(), fs=g('fstatus').value, ft=g('ftag').value, fr=g('fregion').value;
   var items=articles.filter(function(a){
     var isPub=!!a.published;
     if(fs==='pub'&&!isPub) return false;
     if(fs==='draft'&&isPub) return false;
+    if(fs==='similar'&&!(simMap[a.id]&&simMap[a.id].length)) return false;
     if(ft && (a.tags||[]).indexOf(ft)<0) return false;
     if(fr && newsScope(a)!==fr) return false;
     if(q){ var hay=((a.title||'')+' '+(a.titleJa||'')+' '+(a.summaryJa||'')+' '+(a.sourceName||'')+' '+stripHtml(a.bodyJa||a.body||'')+' '+(a.tags||[]).join(' ')).toLowerCase(); if(hay.indexOf(q)<0) return false; }
@@ -571,6 +598,8 @@ function renderList(){
     var hot='<button class="hottgl '+(_hot?'on':'off')+'" data-toggle="hot" data-id="'+a.id+'" title="'+(_hot?'あと'+_hotLeft+'日で自動オフ。クリックでHOTを外す':'クリックでHOTを付ける（7日間表示）')+'">'+(_hot?'🔥 HOT':'HOT')+'</button>';
     var _u=normUrl(a.sourceUrl);
     var dup=(_u&&urlCounts[_u]>1)?'<span class="dup-badge" title="同じソースURLの記事が複数あります">重複</span>':'';
+    var _sm=simMap[a.id];
+    if(_sm&&_sm.length) dup+='<button class="sim-badge" data-sim="'+esc(_sm[0].id)+'" title="内容が似ている既存記事（クリックでプレビュー）:\n'+esc(_sm.map(function(x){ return '・'+x.title+'（類似度 '+Math.round(x.score*100)+'%）'; }).join('\n'))+'">類似</button>';
     var tip=((a.sourceName?'出典: '+a.sourceName+'　':'')+(a.tags||[]).map(function(t){return '#'+t;}).join(' ')).trim();
     return '<tr>'
       +'<td><div class="tcell pv" data-preview="'+a.id+'"'+(tip?' title="'+esc(tip)+'（クリックでプレビュー）"':' title="クリックでプレビュー"')+'>'+dup+(isHot(a)?'<span class="hotbadge">HOT</span>':'')+esc(a.titleJa||a.title||'(無題)')+ai+'</div></td>'
@@ -593,6 +622,7 @@ function renderList(){
     +'<th class="sortable" data-k="sourceDate">投稿日'+arrow('sourceDate')+'</th>'
     +'<th>道場ニュース</th><th></th></tr></thead><tbody>'+rows+'</tbody></table>';
   Array.prototype.forEach.call(g('tbl').querySelectorAll('[data-edit]'),function(b){ b.addEventListener('click',function(){ openEdit(b.dataset.edit); }); });
+  Array.prototype.forEach.call(g('tbl').querySelectorAll('[data-sim]'),function(el){ el.addEventListener('click',function(e){ e.stopPropagation(); openPreview(el.dataset.sim); }); });
   Array.prototype.forEach.call(g('tbl').querySelectorAll('[data-preview]'),function(el){ el.addEventListener('click',function(){ openPreview(el.dataset.preview); }); });
   Array.prototype.forEach.call(g('tbl').querySelectorAll('[data-untag]'),function(b){ b.addEventListener('click',function(){ removeTag(b.dataset.untag, ft); }); });
   Array.prototype.forEach.call(g('tbl').querySelectorAll('[data-del]'),function(b){ b.addEventListener('click',function(){ delArticle(b.dataset.del); }); });
