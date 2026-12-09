@@ -2961,6 +2961,7 @@ function toggleCardSection(){
   }
 }
 function resetCardTerminal(){
+  _ctStopWatchdog();
   if(_ctUnsub){ try{_ctUnsub();}catch(e){} _ctUnsub=null; }
   _clearCtTimeout();
   _ctDocId=null; _cardResult=null;
@@ -2987,6 +2988,7 @@ async function startTerminalPayment(){
   var amount=parseInt(g('ct-amount').value)||0;
   if(amount<=0){ toast('金額を入力してください','err'); return; }
   if(amount>1000000){ toast('金額が上限を超えています','err'); return; }
+  _ctStopWatchdog();
   if(_ctUnsub){ try{_ctUnsub();}catch(e){} _ctUnsub=null; }
   _cardResult=null;
   g('ct-start').disabled=true;
@@ -3029,8 +3031,9 @@ async function startTerminalPayment(){
       if(d.status==='processing'){
         _clearCtTimeout();                    // 端末が受信＝カード入力待ちは長くなり得るのでタイムアウト解除
         g('ct-status').textContent='💳 カード読み取り中…'; g('ct-status').style.color='var(--ink2)';
+        _ctStartWatchdog(ref.id);             // 長く処理中のままなら Stripe 側の結果を確認する
       }else if(d.status==='succeeded'){
-        _clearCtTimeout();
+        _clearCtTimeout(); _ctStopWatchdog();
         _cardResult={paymentIntentId:d.paymentIntentId||null, amount:d.amount};
         g('ct-status').innerHTML='✅ 決済成功 ¥'+Number(d.amount||0).toLocaleString()
           +(d.paymentIntentId?'<br><span style="font-size:10px;color:var(--ink3)">'+escHtml(d.paymentIntentId)+'</span>':'');
@@ -3039,9 +3042,19 @@ async function startTerminalPayment(){
         var sb=g('ct-slip'); if(sb) sb.style.display='inline-flex';   // カード明細スリップ印刷ボタンを表示
         if(_ctUnsub){ try{_ctUnsub();}catch(e){} _ctUnsub=null; }
       }else if(d.status==='failed'){
-        _clearCtTimeout();
+        _clearCtTimeout(); _ctStopWatchdog();
         g('ct-status').textContent='❌ 決済失敗: '+(d.errorMessage||'不明なエラー'); g('ct-status').style.color='var(--red)';
         g('ct-cancel').style.display='none'; g('ct-start').disabled=false;
+        // 「失敗」でも通信切れ等で実は課金済みのことがある → Stripe に確認し、成功なら記録を直す（監視は続けて成功に切り替える）
+        if(d.paymentIntentId){
+          var _fid=ref.id;
+          slipFunctions().httpsCallable('terminalPaymentStatus')({terminalDocId:_fid}).then(function(res){
+            var r=res.data||{};
+            if(r.status==='succeeded'){ g('ct-status').textContent='✅ Stripe 上は決済成功でした（記録を修正しました）'; g('ct-status').style.color='var(--teal)'; }
+            else if(_ctUnsub && _ctDocId===_fid){ try{_ctUnsub();}catch(e){} _ctUnsub=null; }
+          }).catch(function(){ if(_ctUnsub && _ctDocId===_fid){ try{_ctUnsub();}catch(e){} _ctUnsub=null; } });
+          return;
+        }
         if(_ctUnsub){ try{_ctUnsub();}catch(e){} _ctUnsub=null; }
       }else if(d.status==='canceled'){
         _clearCtTimeout();
@@ -3080,6 +3093,25 @@ async function resetTerminalAll(){
   resetCardTerminal();
   toggleCardSection();
   toast('端末をリセットしました'+(n?'（'+n+'件の決済を中止）':''));
+}
+// 処理中（カード読み取り中）が長引いたら、Stripe 側の実際の結果を定期的に確認する。
+// 端末アプリが課金後に落ちた／通信が切れて結果を書き戻せなかった場合でも、成功なら記録を直して会計を進められる。
+var _ctWatch=null, _ctWatchStart=0;
+function _ctStopWatchdog(){ if(_ctWatch){ clearInterval(_ctWatch); _ctWatch=null; } }
+function _ctStartWatchdog(docId){
+  if(_ctWatch) return;
+  _ctWatchStart=Date.now();
+  _ctWatch=setInterval(function(){
+    if(_ctDocId!==docId || _cardResult){ _ctStopWatchdog(); return; }
+    var sec=Math.round((Date.now()-_ctWatchStart)/1000);
+    if(sec<60) return;
+    g('ct-status').innerHTML='💳 カード読み取り中…（'+sec+'秒）<br><span style="font-size:11px;color:var(--ink3)">長引いています。端末の画面を確認してください。Stripe 側の結果も自動で確認しています。</span>';
+    slipFunctions().httpsCallable('terminalPaymentStatus')({terminalDocId:docId}).then(function(res){
+      var r=res.data||{};
+      if(r.status==='succeeded') _ctStopWatchdog(); // 記録は関数側で succeeded に直る → 監視で成功表示に切替
+    }).catch(function(){});
+    if(sec>300){ _ctStopWatchdog(); g('ct-status').innerHTML='⚠ 端末から5分以上応答がありません。<br><span style="font-size:11px;color:var(--ink3)">端末とアプリを確認し、課金されていないことを確かめてから「中止」→「再送信」してください。</span>'; g('ct-status').style.color='var(--red)'; g('ct-start').disabled=false; g('ct-start').textContent='再送信'; }
+  },15000);
 }
 async function cancelTerminalPayment(){
   if(!_ctDocId) return;

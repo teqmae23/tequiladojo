@@ -1092,6 +1092,16 @@ exports.stripeWebhook = functions
         }
         await snap.docs[0].ref.update(upd);
       }
+    } else if (event.type === 'payment_intent.succeeded' && obj.metadata && obj.metadata.source === 'wisepad3' && obj.metadata.terminalDocId) {
+      // 店頭カード決済の成功を Stripe から直接受け取り、端末アプリが書き戻せなかった場合でも記録を成功にする
+      try {
+        const ref = db.collection('terminalPayments').doc(String(obj.metadata.terminalDocId));
+        const snap = await ref.get();
+        if (snap.exists && snap.data().status !== 'succeeded') {
+          await ref.set({ status: 'succeeded', paymentIntentId: obj.id, errorMessage: null, repairedFrom: snap.data().status || null,
+            repairedAt: admin.firestore.FieldValue.serverTimestamp(), updatedAt: admin.firestore.FieldValue.serverTimestamp() }, { merge: true });
+        }
+      } catch (e) { console.error('webhook terminal succeeded', e && e.message); }
     } else if (event.type === 'checkout.session.completed') {
       // 単発購入（セミナー等）の完了 → 購入記録を書き込み
       const md = obj.metadata || {};
@@ -1881,6 +1891,8 @@ exports.terminalCreatePaymentIntent = functions
   .runWith({ secrets: ['STRIPE_SECRET_KEY'] })
   .https.onCall(async (data, context) => {
     await assertStaff(context);
+    // 端末アプリが定期的に呼んで関数を温めておく（コールドスタートで決済開始が遅れる/タイムアウトするのを防ぐ）
+    if (data && data.warmup) return { ok: true, warm: true };
     const stripe = require('stripe')(stripeSecretKey.value());
     const amount = Math.round(Number(data && data.amount));
     if (!Number.isInteger(amount) || amount <= 0) {
@@ -1895,9 +1907,53 @@ exports.terminalCreatePaymentIntent = functions
       payment_method_types: ['card_present'],
       capture_method: 'automatic',
       description: (data && data.description) ? String(data.description).slice(0, 200) : 'テキーラ道場 お会計',
-      metadata: { source: 'wisepad3' },
+      metadata: Object.assign({ source: 'wisepad3' }, (data && data.terminalDocId) ? { terminalDocId: String(data.terminalDocId).slice(0, 100) } : {}),
     });
+    // 決済記録に PaymentIntent を先に結び付けておく（端末アプリが確定後に落ちても、Stripe側の結果で照合・復旧できる）
+    if (data && data.terminalDocId) {
+      try {
+        await db.collection('terminalPayments').doc(String(data.terminalDocId)).set({
+          paymentIntentId: pi.id, piCreatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        }, { merge: true });
+      } catch (e) { /* 記録できなくても決済は続行 */ }
+    }
     return { id: pi.id, clientSecret: pi.client_secret };
+  });
+
+// 店頭カード決済の実際の結果を Stripe に問い合わせ、記録（terminalPayments）と食い違っていれば直す。
+// 端末アプリの「確定失敗」（通信切れ等）や、アプリが落ちて「処理中」のまま残った決済でも、
+// Stripe 側で支払いが成功していれば succeeded に復旧する（二重決済の防止）。
+// 入力: { terminalDocId } または { paymentIntentId }
+exports.terminalPaymentStatus = functions
+  .runWith({ secrets: ['STRIPE_SECRET_KEY'] })
+  .https.onCall(async (data, context) => {
+    await assertStaff(context);
+    const stripe = require('stripe')(stripeSecretKey.value());
+    let docRef = null, doc = null;
+    let piId = data && data.paymentIntentId ? String(data.paymentIntentId) : '';
+    if (data && data.terminalDocId) {
+      docRef = db.collection('terminalPayments').doc(String(data.terminalDocId));
+      const snap = await docRef.get();
+      if (snap.exists) { doc = snap.data(); if (!piId) piId = doc.paymentIntentId || ''; }
+    }
+    if (!piId) return { found: false, reason: 'no-payment-intent' };
+    const pi = await stripe.paymentIntents.retrieve(piId, { expand: ['latest_charge'] });
+    const ch = pi.latest_charge && typeof pi.latest_charge === 'object' ? pi.latest_charge : null;
+    const cp = (ch && ch.payment_method_details && ch.payment_method_details.card_present) || {};
+    const out = { found: true, paymentIntentId: pi.id, status: pi.status, amount: pi.amount,
+      lastError: pi.last_payment_error ? (pi.last_payment_error.message || pi.last_payment_error.code || null) : null,
+      brand: cp.brand || null, last4: cp.last4 || null, repaired: false };
+    if (!docRef && pi.metadata && pi.metadata.terminalDocId) {
+      docRef = db.collection('terminalPayments').doc(String(pi.metadata.terminalDocId));
+      const snap = await docRef.get(); doc = snap.exists ? snap.data() : null;
+    }
+    if (docRef && doc && pi.status === 'succeeded' && doc.status !== 'succeeded') {
+      await docRef.set({ status: 'succeeded', paymentIntentId: pi.id, errorMessage: null, repairedFrom: doc.status || null,
+        repairedAt: admin.firestore.FieldValue.serverTimestamp(), updatedAt: admin.firestore.FieldValue.serverTimestamp() }, { merge: true });
+      out.repaired = true;
+      writeServerJournal('update', 'terminalPayments', docRef.id, { status: doc.status || null }, { status: 'succeeded', paymentIntentId: pi.id }, 'terminalPaymentStatus');
+    }
+    return out;
   });
 
 // 決済のカード情報（ブランド・読み取り方法）を PaymentIntent から取得する。

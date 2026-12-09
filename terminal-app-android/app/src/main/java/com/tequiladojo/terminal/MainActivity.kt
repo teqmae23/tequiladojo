@@ -3,6 +3,9 @@ package com.tequiladojo.terminal
 import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.WindowManager
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
@@ -21,6 +24,7 @@ import com.stripe.stripeterminal.external.callable.MobileReaderListener
 import com.stripe.stripeterminal.external.callable.PaymentIntentCallback
 import com.stripe.stripeterminal.external.callable.ReaderCallback
 import com.stripe.stripeterminal.external.callable.TerminalListener
+import com.stripe.stripeterminal.external.models.BatteryStatus
 import com.stripe.stripeterminal.external.models.ConnectionConfiguration
 import com.stripe.stripeterminal.external.models.ConnectionStatus
 import com.stripe.stripeterminal.external.models.DisconnectReason
@@ -28,6 +32,9 @@ import com.stripe.stripeterminal.external.models.DiscoveryConfiguration
 import com.stripe.stripeterminal.external.models.PaymentIntent
 import com.stripe.stripeterminal.external.models.PaymentStatus
 import com.stripe.stripeterminal.external.models.Reader
+import com.stripe.stripeterminal.external.models.ReaderDisplayMessage
+import com.stripe.stripeterminal.external.models.ReaderInputOptions
+import com.stripe.stripeterminal.external.models.ReaderSoftwareUpdate
 import com.stripe.stripeterminal.external.models.TerminalException
 import com.stripe.stripeterminal.log.LogLevel
 import com.tequiladojo.terminal.databinding.ActivityMainBinding
@@ -65,6 +72,23 @@ class MainActivity : AppCompatActivity() {
 
     private val prefs by lazy { getSharedPreferences("tdterminal", MODE_PRIVATE) }
 
+    // 接続中かどうか（自動再接続・要求時の再接続を二重に走らせない）
+    private var connecting = false
+    // 未接続時に届いた決済要求は、再接続できたら続けて処理する
+    private var afterConnect: (() -> Unit)? = null
+    private var afterConnectFail: ((String) -> Unit)? = null
+    private val ui = Handler(Looper.getMainLooper())
+    // 決済用の Cloud Function を定期的に呼んで温めておく（夜の最初の決済がコールドスタートで遅れる/失敗するのを防ぐ）
+    private val warmup = object : Runnable {
+        override fun run() {
+            if (isLoggedIn()) {
+                FirebaseFunctions.getInstance("us-central1").getHttpsCallable("terminalCreatePaymentIntent")
+                    .call(hashMapOf("warmup" to true))
+            }
+            ui.postDelayed(this, 8 * 60 * 1000L)
+        }
+    }
+
     private val requiredPermissions = arrayOf(
         Manifest.permission.ACCESS_FINE_LOCATION,
         Manifest.permission.BLUETOOTH_CONNECT,
@@ -83,7 +107,15 @@ class MainActivity : AppCompatActivity() {
         b.btnCharge.setOnClickListener { charge() }
         b.btnReset.setOnClickListener { resetProcessing() }
 
+        // 営業中に画面が消えると、Bluetooth 接続や会計画面からの待ち受けが止まり不安定になる。画面を点けたままにする。
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
         refreshUi()
+        ui.post(warmup)
+        // ログイン済み・Location ID 設定済みなら、起動時に前回の端末へ自動接続
+        if (isLoggedIn() && b.locationId.text.toString().isNotBlank() && hasPermissions()) {
+            discoverAndConnect()
+        }
     }
 
     // ── ① スタッフログイン（Firebase Auth） ──────────────────────
@@ -93,7 +125,10 @@ class MainActivity : AppCompatActivity() {
         if (email.isEmpty() || pw.isEmpty()) { toast("メールとパスワードを入力してください"); return }
         status("ログイン中...")
         FirebaseAuth.getInstance().signInWithEmailAndPassword(email, pw)
-            .addOnSuccessListener { status("ログイン成功"); refreshUi() }
+            .addOnSuccessListener {
+                status("ログイン成功"); refreshUi()
+                if (b.locationId.text.toString().isNotBlank()) ensurePermissionsThen { discoverAndConnect() }
+            }
             .addOnFailureListener { status("ログイン失敗: ${it.message}") }
     }
 
@@ -108,7 +143,13 @@ class MainActivity : AppCompatActivity() {
             TokenProvider(),
             object : TerminalListener {
                 override fun onConnectionStatusChange(status: ConnectionStatus) {
-                    runOnUiThread { refreshUi() }
+                    runOnUiThread {
+                        refreshUi()
+                        // 決済の途中で接続が切れたら、その決済は失敗として会計画面に返す（「処理中」のまま固まらせない）
+                        if (status == ConnectionStatus.NOT_CONNECTED && processing && collectCancelable != null) {
+                            failPayment(currentDoc, "端末との接続が切れました。再接続してから再送信してください")
+                        }
+                    }
                 }
                 override fun onPaymentStatusChange(status: PaymentStatus) {}
             }
@@ -120,18 +161,26 @@ class MainActivity : AppCompatActivity() {
         val locationId = b.locationId.text.toString().trim()
         if (locationId.isEmpty()) { toast("Location ID（tml_...）を入力してください"); return }
         prefs.edit().putString("locationId", locationId).apply()
+        if (connecting) return
+        if (Terminal.isInitialized() && Terminal.getInstance().connectedReader != null) { runAfterConnect(); return }
+        connecting = true
 
         initTerminalIfNeeded()
         status("端末を検索中...（WisePad 3 の電源を入れてください）")
+        val lastSerial = prefs.getString("readerSerial", null)
+        var picked = false
 
         // SDK-VERSION: 版により BluetoothDiscoveryConfiguration の引数が異なります
-        val config = DiscoveryConfiguration.BluetoothDiscoveryConfiguration(0, false)
+        // 検索は20秒で打ち切る（無期限だと見つからない時に固まったままになる）
+        val config = DiscoveryConfiguration.BluetoothDiscoveryConfiguration(20, false)
         discoverCancelable = Terminal.getInstance().discoverReaders(
             config,
             object : DiscoveryListener {
                 override fun onUpdateDiscoveredReaders(readers: List<Reader>) {
-                    val reader = readers.firstOrNull() ?: return
-                    // 最初に見つかった端末に接続（複数運用ならシリアルで選別してください）
+                    if (picked || readers.isEmpty()) return
+                    // 前回つないだ端末（シリアル）を優先。見つからなければ最初の端末
+                    val reader = readers.firstOrNull { lastSerial != null && it.serialNumber == lastSerial } ?: readers.first()
+                    picked = true
                     discoverCancelable?.cancel(object : Callback {
                         override fun onSuccess() {}
                         override fun onFailure(e: TerminalException) {}
@@ -140,13 +189,27 @@ class MainActivity : AppCompatActivity() {
                 }
             },
             object : Callback {
-                override fun onSuccess() {}
+                override fun onSuccess() {
+                    // 検索終了（時間切れ）。端末が見つからなかった場合
+                    if (!picked) {
+                        connecting = false
+                        runOnUiThread { status("端末が見つかりません。WisePad 3 の電源・充電を確認し、もう一度「接続」を押してください") }
+                        failAfterConnect("端末（WisePad 3）が見つかりません。電源を確認してください")
+                    }
+                }
                 override fun onFailure(e: TerminalException) {
+                    if (picked) return // 接続のために検索を止めた場合
+                    connecting = false
                     runOnUiThread { status("検索失敗: ${e.errorMessage}") }
+                    failAfterConnect("端末の検索に失敗しました: ${e.errorMessage}")
                 }
             }
         )
     }
+
+    private fun runAfterConnect() { val f = afterConnect; afterConnect = null; afterConnectFail = null; f?.invoke() }
+    private fun failAfterConnect(msg: String) { val f = afterConnectFail; afterConnect = null; afterConnectFail = null; f?.invoke(msg) }
+    private fun hasPermissions() = requiredPermissions.all { ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED }
 
     // WisePad 3 の予期せぬ切断からの自動再接続を受け取るリスナー。
     // 会計途中に Bluetooth が切れる（＝決済時に "No active reader"）対策の要。
@@ -165,6 +228,42 @@ class MainActivity : AppCompatActivity() {
             processing = false
             runOnUiThread { status("❌ 再接続に失敗しました。もう一度「WisePad 3 に接続」を押してください"); refreshUi() }
         }
+        // SDK-VERSION: 以下は v4 の MobileReaderListener。端末からの案内（カードを挿入/抜いて等）と
+        // ソフトウェア更新・電池をスタッフに見せる（無表示だと「固まった」ように見える原因になる）
+        override fun onRequestReaderInput(options: ReaderInputOptions) {
+            runOnUiThread { status("端末: ${options}（カードをタッチ/挿入/スワイプしてください）") }
+        }
+        override fun onRequestReaderDisplayMessage(message: ReaderDisplayMessage) {
+            val m = when (message) {
+                ReaderDisplayMessage.REMOVE_CARD -> "カードを抜いてください"
+                ReaderDisplayMessage.RETRY_CARD -> "もう一度カードを読み取ってください"
+                ReaderDisplayMessage.INSERT_CARD -> "カードを挿入してください（ICチップ）"
+                ReaderDisplayMessage.INSERT_OR_SWIPE_CARD -> "カードを挿入またはスワイプしてください"
+                ReaderDisplayMessage.SWIPE_CARD -> "カードをスワイプしてください"
+                ReaderDisplayMessage.TRY_ANOTHER_CARD -> "別のカードをお試しください"
+                ReaderDisplayMessage.TRY_ANOTHER_READ_METHOD -> "別の読み取り方法（挿入など）をお試しください"
+                ReaderDisplayMessage.MULTIPLE_CONTACTLESS_CARDS_DETECTED -> "複数のカードを検知しました。1枚だけかざしてください"
+                ReaderDisplayMessage.CHECK_MOBILE_DEVICE -> "お客さまのスマホを確認してください"
+                ReaderDisplayMessage.CARD_REMOVED_TOO_EARLY -> "カードが早く抜かれました。もう一度お願いします"
+                else -> message.toString()
+            }
+            runOnUiThread { status("端末: $m") }
+        }
+        override fun onStartInstallingUpdate(update: ReaderSoftwareUpdate, cancelable: Cancelable?) {
+            runOnUiThread { status("端末のソフトウェアを更新中…（数分かかります。電源を切らないでください）") }
+        }
+        override fun onReportReaderSoftwareUpdateProgress(progress: Float) {
+            runOnUiThread { status("端末のソフトウェアを更新中… ${(progress * 100).toInt()}%") }
+        }
+        override fun onFinishInstallingUpdate(update: ReaderSoftwareUpdate?, e: TerminalException?) {
+            runOnUiThread { status(if (e == null) "端末の更新が完了しました" else "端末の更新に失敗: ${e.errorMessage}") }
+        }
+        override fun onReportLowBatteryWarning() {
+            runOnUiThread { toast("WisePad 3 の電池残量が少なくなっています。充電してください") }
+        }
+        override fun onBatteryLevelUpdate(batteryLevel: Float, batteryStatus: BatteryStatus, isCharging: Boolean) {
+            runOnUiThread { b.connState.text = "端末: 接続済み（電池 ${(batteryLevel * 100).toInt()}%${if (isCharging) "・充電中" else ""}）" }
+        }
     }
 
     private fun connectTo(reader: Reader, locationId: String) {
@@ -182,13 +281,18 @@ class MainActivity : AppCompatActivity() {
             object : ReaderCallback {
                 override fun onSuccess(r: Reader) {
                     connectedReader = r
-                    processing = false
+                    connecting = false
+                    if (afterConnect == null) processing = false
+                    r.serialNumber?.let { prefs.edit().putString("readerSerial", it).apply() }
                     runOnUiThread { status("接続完了: ${r.serialNumber ?: ""}（会計画面からの決済を待ち受け中）"); refreshUi() }
                     startQueueListener()
                     startControlListener()
+                    runOnUiThread { runAfterConnect() }
                 }
                 override fun onFailure(e: TerminalException) {
+                    connecting = false
                     runOnUiThread { status("接続失敗: ${e.errorMessage}") }
+                    failAfterConnect("端末に接続できませんでした: ${e.errorMessage}")
                 }
             }
         )
@@ -251,6 +355,8 @@ class MainActivity : AppCompatActivity() {
         status("決済を準備中... ¥$amount")
         // 1) サーバーで PaymentIntent を作成し client_secret / id を得る
         val payload = hashMapOf<String, Any>("amount" to amount, "description" to "テキーラ道場 お会計")
+        // 決済記録と PaymentIntent を先に結び付ける（アプリが落ちても Stripe 側の結果で照合・復旧できる）
+        doc?.id?.let { payload["terminalDocId"] = it }
         FirebaseFunctions.getInstance("us-central1")
             .getHttpsCallable("terminalCreatePaymentIntent")
             .call(payload)
@@ -279,7 +385,8 @@ class MainActivity : AppCompatActivity() {
                                 succeedPayment(doc, piId ?: confirmed.id, amount)
                             }
                             override fun onFailure(e: TerminalException) {
-                                failPayment(doc, "確定失敗: ${e.errorMessage}")
+                                // 通信切れ等で「確定失敗」でも、実は課金済みのことがある。Stripe 側の結果を確認してから判断（二重決済の防止）
+                                verifyThen(doc, piId, amount, "確定失敗: ${e.errorMessage}")
                             }
                         })
                     }
@@ -292,6 +399,18 @@ class MainActivity : AppCompatActivity() {
                 failPayment(doc, "PaymentIntent取得失敗: ${e.errorMessage}")
             }
         })
+    }
+
+    private fun verifyThen(doc: DocumentReference?, piId: String?, amount: Long, failMsg: String) {
+        if (piId.isNullOrEmpty()) { failPayment(doc, failMsg); return }
+        FirebaseFunctions.getInstance("us-central1").getHttpsCallable("terminalPaymentStatus")
+            .call(hashMapOf("paymentIntentId" to piId))
+            .addOnSuccessListener { res ->
+                @Suppress("UNCHECKED_CAST")
+                val st = (res.data as? Map<String, Any?>)?.get("status") as? String
+                if (st == "succeeded") succeedPayment(doc, piId, amount) else failPayment(doc, failMsg)
+            }
+            .addOnFailureListener { failPayment(doc, "$failMsg（Stripeで結果を確認してください）") }
     }
 
     // 中止・置き換え済みの古い決済のコールバック（遅れて届く失敗通知など）は無視する
@@ -378,20 +497,24 @@ class MainActivity : AppCompatActivity() {
                 }
                 val amount = d.getLong("amount") ?: return@addSnapshotListener
                 if (amount <= 0) return@addSnapshotListener
-                // 端末未接続なら黙って無視せず、会計画面に理由を返す（無反応で固まらせない）。
-                if (!Terminal.isInitialized() || Terminal.getInstance().connectedReader == null) {
-                    d.reference.update(
-                        mapOf(
-                            "status" to "failed",
-                            "errorMessage" to "端末が接続されていません。アプリで「WisePad 3 に接続」を押してから再送信してください。",
-                            "updatedAt" to FieldValue.serverTimestamp()
-                        )
-                    )
-                    runOnUiThread { status("⚠ 会計から決済要求がありましたが端末が未接続です。接続してください。") }
-                    return@addSnapshotListener
-                }
                 processing = true
                 val ref = d.reference
+                // 端末が切れていたら（WisePad 3 の自動電源オフ等）、まず自動で再接続してから決済する。
+                // 再接続できなければ理由を会計画面に返す（無反応で固まらせない）。
+                if (!Terminal.isInitialized() || Terminal.getInstance().connectedReader == null) {
+                    ref.update(mapOf("status" to "processing", "note" to "端末に再接続中", "updatedAt" to FieldValue.serverTimestamp()))
+                    runOnUiThread { status("会計から決済要求あり。端末に再接続しています…") }
+                    afterConnect = {
+                        runOnUiThread { b.amount.setText(amount.toString()) }
+                        startCharge(amount, ref)
+                    }
+                    afterConnectFail = { msg ->
+                        processing = false
+                        ref.update(mapOf("status" to "failed", "errorMessage" to "$msg。アプリで「WisePad 3 に接続」を押してから再送信してください。", "updatedAt" to FieldValue.serverTimestamp()))
+                    }
+                    runOnUiThread { if (hasPermissions()) discoverAndConnect() else failAfterConnect("Bluetooth の権限がありません") }
+                    return@addSnapshotListener
+                }
                 ref.update(
                     mapOf(
                         "status" to "processing",
@@ -477,6 +600,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        ui.removeCallbacks(warmup)
         stopQueueListener()
     }
 

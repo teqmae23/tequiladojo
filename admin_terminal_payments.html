@@ -638,6 +638,8 @@ function renderStore(){
             :(r.status==="canceled"?("<span class='dim'>"+(r.canceledByAdmin?"管理者が中断":"会計画面で中止")+"</span>")
             :(isUnprocessed?("<span class='dim'>"+esc(r.description||"未処理")+"</span> <button class='btn bs sm' data-cancel='"+esc(r.id)+"'>⛔中断にする</button>")
             :"<span class='dim'>"+esc(r.description||"")+"</span>"));
+    // 失敗・中止・処理中でも PaymentIntent があれば、Stripe 上の実際の結果を確認できる（課金済みなら成功に修正）
+    if(r.status!=="succeeded" && r.paymentIntentId) note+=" <button class='btn bs sm' data-pistatus='"+esc(r.id)+"' title='Stripe 上の実際の決済結果を確認し、成功していれば記録を修正'>🔍 Stripeで確認</button>";
     var hideBtn=!canHide(r)?"":(r.hidden
       ?" <button class='btn bp sm' data-unhide='"+esc(r.id)+"' title='非表示を解除します。対象来場は「紐づけ」から手動で設定してください'>↩ 再表示</button>"
       :" <button class='btn bs sm' data-hide='"+esc(r.id)+"' title='対象来場の紐づけを解除して非表示にします'>🙈 非表示</button>");
@@ -667,6 +669,16 @@ g("rows").addEventListener("click",function(e){
   if(cp){
     var t=cp.getAttribute("data-copy")||"";
     if(navigator.clipboard){ navigator.clipboard.writeText(t).then(function(){toast("コピーしました","inf");}); }
+    return;
+  }
+  var ps=e.target.closest("[data-pistatus]");
+  if(ps){
+    ps.disabled=true; ps.textContent="確認中…";
+    fbFunctions.httpsCallable("terminalPaymentStatus")({terminalDocId:ps.getAttribute("data-pistatus")}).then(function(res){
+      var r=res.data||{};
+      if(r.repaired){ toast("Stripe 上は決済成功でした。記録を「成功」に修正しました","inf"); load(); }
+      else { toast("Stripe 上の状態: "+(r.status||"不明")+(r.lastError?"（"+r.lastError+"）":""),"inf"); ps.disabled=false; ps.textContent="🔍 Stripeで確認"; }
+    }).catch(function(err){ toast("確認できません: "+err.message,"err"); ps.disabled=false; ps.textContent="🔍 Stripeで確認"; });
     return;
   }
   var ts=e.target.closest("[data-tabsettle]");
