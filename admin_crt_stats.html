@@ -217,10 +217,10 @@ select[multiple]{height:96px;}
       </div>
       <div class="filter-group">
         <div class="filter-label">地域<span class="sel-all"><button type="button" onclick="selMultiAll('f-grupo',true)">全選択</button><button type="button" onclick="selMultiAll('f-grupo',false)">全解除</button></span></div>
-        <select id="f-grupo" multiple></select>
+        <select id="f-grupo" multiple onchange="filterPaisByRegion()"></select>
       </div>
       <div class="filter-group">
-        <div class="filter-label">国 (複数選択可)<span class="sel-all"><button type="button" onclick="selMultiAll('f-pais',true)">全選択</button><button type="button" onclick="selMultiAll('f-pais',false)">全解除</button></span></div>
+        <div class="filter-label">国 (複数選択可)<span id="f-pais-count" style="font-weight:400;"></span><span class="sel-all"><button type="button" onclick="selMultiAll('f-pais',true)">全選択</button><button type="button" onclick="selMultiAll('f-pais',false)">全解除</button></span></div>
         <select id="f-pais" multiple></select>
       </div>
     </div>
@@ -1069,6 +1069,7 @@ function populateFilters() {
     none.value = '__none__'; none.textContent = '（未分類）';
     rsel.appendChild(none);
   }
+  filterPaisByRegion();
 
   var yr = db.exec('SELECT MIN(Año), MAX(Año) FROM exports');
   if (yr.length && yr[0].values.length) {
@@ -1186,7 +1187,30 @@ function clearFilter() {
 function selMultiAll(id, on) {
   var sel = document.getElementById(id);
   if (!sel) return;
-  Array.from(sel.options).forEach(function(o) { o.selected = !!on; });
+  // 非表示（地域で絞られた国など）の項目は対象外
+  Array.from(sel.options).forEach(function(o) { if (!o.hidden) o.selected = !!on; });
+  if (id === 'f-grupo') filterPaisByRegion();
+}
+
+// 地域を選んだら、国リストをその地域の国だけに絞って表示（地域未選択なら全件）
+function filterPaisByRegion() {
+  var rsel = document.getElementById('f-grupo'), psel = document.getElementById('f-pais');
+  if (!rsel || !psel) return;
+  var regs = Array.from(rsel.selectedOptions).map(function(o) { return o.value; });
+  var shown = 0;
+  Array.from(psel.options).forEach(function(o) {
+    var ok = true;
+    if (regs.length) {
+      var sub = subregionOf(o.value);
+      ok = sub ? (regs.indexOf('S:' + sub) >= 0 || regs.indexOf('M:' + macroOf(sub)) >= 0) : regs.indexOf('__none__') >= 0;
+    }
+    o.hidden = !ok;
+    o.style.display = ok ? '' : 'none';
+    if (!ok) o.selected = false; // 見えない国が選ばれたまま残らないように
+    if (ok) shown++;
+  });
+  var cnt = document.getElementById('f-pais-count');
+  if (cnt) cnt.textContent = regs.length ? '（' + shown + 'か国）' : '';
 }
 
 // ─────────────────────────────────────────────────────────
