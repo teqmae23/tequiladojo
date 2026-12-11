@@ -364,7 +364,7 @@ var AuthRole = (function() {
       else    console.log('[件数突合OK] ' + label + ': ' + src + '件 = ' + sum + '件');
     }catch(e){}
     if(opts.silent !== true){
-      if(!ok) showReconcileError(res, parts);
+      if(!ok) showReconcileError(res, parts, opts.detail);
       else    clearReconcileError(label);   // 解消したラベルは既存のバナー行を消す
     }
     return res;
@@ -385,7 +385,8 @@ var AuthRole = (function() {
   }
 
   // 突合NGを画面に表示（固定バナー・複数件は蓄積して一覧表示）
-  function showReconcileError(res, parts){
+  // detail: 不整合の原因レコード（どのバケツにも入らなかったもの）の説明。あれば2行目に表示
+  function showReconcileError(res, parts, detail){
     try{
       if(!document.body) return;
       var id = 'auth-role-reconcile-banner';
@@ -417,6 +418,12 @@ var AuthRole = (function() {
       line.setAttribute('data-rc-label', res.label);
       line.style.cssText = 'padding:3px 0;border-top:1px solid rgba(255,255,255,.25)';
       line.textContent = '● ' + res.label + ': 元' + res.src + '件 ≠ 分類合計' + res.sum + '件 （差 ' + (res.diff>0?'+':'') + res.diff + '）' + (parts && parts.length ? ' / ' + parts.join(', ') : '');
+      if(detail){
+        var dl = document.createElement('div');
+        dl.style.cssText = 'margin:3px 0 0 14px;font-size:12px;opacity:.95;white-space:pre-wrap;user-select:text';
+        dl.textContent = '↳ 原因: ' + detail;
+        line.appendChild(dl);
+      }
       if(!prev) list2.appendChild(line);
     }catch(e){}
   }
