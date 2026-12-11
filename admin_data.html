@@ -1478,6 +1478,7 @@ tbody tr:hover{background:rgba(200,146,30,.025)}
 window.JOURNAL_PAGE = 'admin_data';
 </script>
 <script src="/journal.js?v=20260706"></script>
+<script src="/blind-cancel.js?v=20261211"></script>
 <script src="/doc-editor.js?v=20261105"></script>
 <script src="/bottle-weight.js?v=20260724"></script>
 <script src="/keepbottle.js?v=20260912a"></script>
@@ -6888,8 +6889,13 @@ async function treeDelOrder(orderId){
     var toCancel=[orderId];   // served:0 にする注文ID
     var payerUpdate=null;     // 受取1件削除時の支払者 giftCount/giftTo 更新
     var extraMsg='';
+    var blindPurge=false;     // ブラインド: 一緒に注文した全件キャンセル＋ブラインドデータ削除
 
-    if(base.isGiftPayer){
+    if(base.blindId===1 && batchId){
+      batchDocs.forEach(function(d){ if(d.id!==orderId && d.data().served!==0) toCancel.push(d.id); });
+      blindPurge=true;
+      extraMsg='ブラインド注文のため、一緒に注文した '+(toCancel.length-1)+'件もキャンセルし、ブラインドの記録（結果・回答）も削除します。';
+    } else if(base.isGiftPayer){
       // 奢り支払者を削除 → 同一batchの受取(¥0)・本人注文もまとめてキャンセル
       batchDocs.forEach(function(d){
         if(d.id===orderId) return;
@@ -6920,6 +6926,10 @@ async function treeDelOrder(orderId){
         if(payerUpdate){ batch.update(db.collection('orders').doc(payerUpdate.id),{giftCount:payerUpdate.giftCount, giftTo:payerUpdate.giftTo}); }
         await batch.commit();
         toCancel.forEach(function(cid){ var b=dataOf(cid); writeJournal('update','orders',cid,b,Object.assign({},b||{},{served:0})); });
+        if(blindPurge && window.BlindCancel){
+          var gids=[]; toCancel.forEach(function(cid){ var o=dataOf(cid); if(o&&o.orderGroupId&&gids.indexOf(o.orderGroupId)<0) gids.push(o.orderGroupId); });
+          try{ await BlindCancel.purge(db,batchId,gids); }catch(e){ toast('ブラインドデータ削除失敗: '+e.message,'err'); }
+        }
         if(payerUpdate) writeJournal('update','orders',payerUpdate.id,payerUpdate.before,Object.assign({},payerUpdate.before,{giftCount:payerUpdate.giftCount,giftTo:payerUpdate.giftTo}));
         toast((toCancel.length>1||payerUpdate)?'関連注文もまとめて処理しました':'注文をキャンセルしました');
         loadTree();

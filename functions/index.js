@@ -217,7 +217,9 @@ exports.getMemberActivity = functions.region('asia-northeast1')
         const s2 = await db.collection('orders').where('visitId', 'in', chunk).get();
         s2.forEach((d) => { ordersMap[d.id] = Object.assign({ id: d.id }, d.data()); });
       }
-      orders = Object.values(ordersMap);
+      // キャンセル済(served=0)は会員の注文履歴・試飲履歴に一切出さない（売上データ画面でのみ確認）。
+      // 有効な注文が残っていないバッチのブラインド結果も、下の batchIds から外れて返らない。
+      orders = Object.values(ordersMap).filter((o) => !(o.served === 0 || o.served === '0'));
 
       // blindResults: 自分の注文が属するバッチ全員分（正解表示・同席者表示に必要）
       const batchIds = [...new Set(orders.map((o) => o.batchId).filter(Boolean))];
@@ -243,6 +245,7 @@ exports.getMemberActivity = functions.region('asia-northeast1')
           // 奢りの支払注文(isGiftPayer)は「支払のみ・本人は飲んでいない」ため同席者に数えない。
           // 本人も飲む場合は別途 isGiftSelf の0円注文があり、そちらが同席者として拾われる。
           if (o.isGiftPayer) return;
+          if (o.served === 0 || o.served === '0') return; // キャンセル済は同席者に数えない
           const vk = o.visitKey || o.visitId;
           if (vk && !myVkSet.has(vk)) batchOrders.push({ visitKey: vk, batchId: o.batchId });
         });
