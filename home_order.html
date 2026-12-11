@@ -698,6 +698,7 @@ body.popup-mode .modal-panel{border-radius:0;max-width:100%;box-shadow:none;min-
 <div id="toast"></div>
 
 <script src="blind-result.js?v=20260907f"></script>
+<script src="/blind-cancel.js?v=20261211"></script>
 
 <script>
 
@@ -986,10 +987,10 @@ async function loadTodayData(){
   });
   allGroups=Object.entries(gmap).map(([gid,orders])=>{
     // served判定：グループ内は全order同一値のはず（sample1件で代表）
-    const sample=orders.find(o=>o.served!==undefined)||orders[0];
+    const sample=orders.find(o=>o.served!==undefined&&o.served!==0)||orders.find(o=>o.served!==undefined)||orders[0]; // キャンセル済(0)以外を代表に
     const served=sample.served??1;
     // 不一致チェック：グループ内のservedが揃っていない場合はエラーをコンソールに出力
-    const servedVals=orders.map(o=>o.served??1);
+    const servedVals=orders.filter(o=>o.served!==0).map(o=>o.served??1); // 個別キャンセル(0)は不一致扱いにしない
     const allSame=servedVals.every(v=>v===servedVals[0]);
     if(!allSame){
       console.error('[served不一致] orderGroupId:', orders[0]?.orderGroupId,
@@ -1026,7 +1027,7 @@ async function loadTodayData(){
     // （未提供の注文が提供済みバッチに埋もれて、そのまま一括提供済みに流される事故を防止）
     const served=groups.some(g=>g.served===1)?1
                 :groups.some(g=>g.served===2)?2
-                :groups[0].served;
+                :((groups.find(g=>g.served!==0)||groups[0]).served); // 一部だけキャンセル済でも、残りが有効ならキャンセル扱いにしない
     const isBlind=groups.some(g=>g.isBlind);
     const hasResult=groups.every(g=>!g.isBlind||g.hasResult);
     const orderTime=groups[0].orderTime;
@@ -1073,7 +1074,7 @@ function isCheckedOut(visitKey){
 function renderOrderList(){
   const pending    =allBatchGroups.filter(b=>b.served===1);
   const blindPend  =allBatchGroups.filter(b=>b.served===2);
-  const doneAll    =allBatchGroups.filter(b=>b.served===3||b.served===0);
+  const doneAll    =allBatchGroups.filter(b=>b.served===3); // キャンセル済(served=0)は一覧に出さない（売上データ画面でのみ確認）
 
   // 提供済み絞り込み
   const whoF  =(document.getElementById('f-done-who')||{}).value||'';
@@ -1328,6 +1329,11 @@ async function cancelChecked(section){
     }
     await fsBatch.commit();
     _cxJournal.forEach(j=>writeJournal('update','orders',j.id,j.before,{served:0}));
+    // ブラインドはブラインドデータ（結果・回答・入力状態）も削除
+    for(const bid of bids){
+      const b=allBatchGroups.find(x=>x.bid===bid);
+      if(b&&b.isBlind) await _purgeBlind(b);
+    }
     await loadTodayData();renderOrderList();
     showToast(`${bids.length}グループをキャンセルしました`,'info');
   }catch(e){showToast('キャンセル失敗: '+e.message,'error');}
@@ -1355,10 +1361,35 @@ function _batchEquivOrders(order,batch){
   return result.length?result:[order];
 }
 
+// ブラインドのバッチ（一緒に注文したもの全部）をキャンセルし、ブラインドデータも削除
+async function _purgeBlind(b){
+  try{
+    if(window.BlindCancel) await BlindCancel.purge(db,b.batchId||null,b.groups.map(g=>g.gid));
+  }catch(e){ showToast('ブラインドデータ削除に失敗: '+e.message,'error'); }
+}
+async function cancelBlindBatch(b){
+  const targets=b.groups.flatMap(g=>g.orders).filter(o=>o.served!==0);
+  if(!confirm(`ブラインド注文です。一緒に注文した ${targets.length}件をすべてキャンセルし、ブラインドの記録（結果・回答）も削除します。よろしいですか？`))return;
+  try{
+    const fb=db.batch();
+    const _j=[];
+    for(const o of targets){fb.update(db.collection('orders').doc(o.id),{served:0});_j.push({id:o.id,before:{served:o.served}});o.served=0;}
+    if(targets.length) await fb.commit();
+    _j.forEach(j=>writeJournal('update','orders',j.id,j.before,{served:0}));
+    await _purgeBlind(b);
+    await loadTodayData();renderOrderList();
+    showToast(`ブラインド ${targets.length}件をキャンセルしました`,'info');
+  }catch(e){showToast('キャンセル失敗: '+e.message,'error');}
+}
+
 async function cancelSetGroupItems(setGroupId){
+  {
+    const bb=allBatchGroups.find(b=>b.isBlind&&b.groups.some(g=>g.orders.some(o=>o.setGroupId===setGroupId)));
+    if(bb) return cancelBlindBatch(bb);
+  }
   if(!confirm('このセット内の全アイテムをキャンセルしますか？'))return;
   try{
-    const allOrders=allBatches.flatMap(b=>b.groups.flatMap(g=>g.orders));
+    const allOrders=allBatchGroups.flatMap(b=>b.groups.flatMap(g=>g.orders));
     const targets=allOrders.filter(o=>o.setGroupId===setGroupId&&o.served!==0);
     if(!targets.length)return;
     const fb=db.batch();
@@ -1374,6 +1405,7 @@ async function cancelOrderItem(orderId){
   const found=_findOrderById(orderId);
   if(!found)return;
   const{order,batch}=found;
+  if(batch.isBlind) return cancelBlindBatch(batch); // ブラインドは1件だけのキャンセル不可＝一緒に注文した全件をキャンセル
   const equivs=_batchEquivOrders(order,batch);
   const n=equivs.length;
   const msg=n>1
