@@ -389,6 +389,8 @@ var BlindResult = (function(){
         if(!isMyRow){
           if(chosen){
             if(isRevealed){
+              // 会員入力許可中に結果公開した場合も、正解/不正解の色を付ける（以前は自分の行以外に色が付かなかった）
+              if(colAllFilled[mki]) cellClass += (chosen === marks[mki]) ? ' correct' : ' wrong';
               var ms2 = _markSym(blindMarks.find(function(x){ return x.id === chosen; }) || {id: chosen});
               cellContent = '<span style="color:' + ms2.color + ';font-weight:700;font-size:12px;letter-spacing:-1px">' + ms2.sym + '</span>';
             } else {
