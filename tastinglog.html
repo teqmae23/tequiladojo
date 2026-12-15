@@ -20,7 +20,7 @@ body{background:var(--cream);color:var(--ink);font-family:var(--sans);font-size:
 .top-bar{background:#1a1008;padding:10px 16px;display:flex;align-items:center;gap:10px;position:sticky;top:0;z-index:100;}
 .back-btn{color:rgba(255,255,255,.7);text-decoration:none;font-size:13px;}
 .back-btn:hover{color:#fff;}
-.top-title{color:#fff;font-size:15px;font-weight:700;flex:1;}
+.top-title{color:#fff;font-size:15px;font-weight:700;flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
 .logout-btn{background:none;border:1px solid rgba(255,255,255,.3);color:rgba(255,255,255,.7);padding:4px 10px;border-radius:4px;font-size:11px;cursor:pointer;}
 
 /* ログイン */
@@ -38,6 +38,10 @@ body{background:var(--cream);color:var(--ink);font-family:var(--sans);font-size:
 .style-sw .sw-opt{background:none;border:none;padding:0 2px;font:inherit;font-size:13px;font-weight:400;color:var(--gold-d);cursor:pointer;text-decoration:underline;text-underline-offset:2px;}
 .style-sw .sw-opt.on{font-weight:700;color:var(--ink);cursor:default;text-decoration:none;}
 .style-sw .sw-sep{margin:0 2px;}
+/* 定番品／非定番品 見出し */
+.sec-h{grid-column:1/-1;font-size:13px;font-weight:700;color:var(--ink2);padding:6px 2px 2px;}
+.sec-h.sec-off{margin-top:14px;border-top:1px dashed var(--border2);padding-top:12px;}
+.sec-h .sec-n{font-size:11px;font-weight:400;color:var(--ink3);margin-left:6px;font-family:var(--mono);}
 
 /* 達成率 */
 .ach-bar{background:#fff;border:1px solid var(--border);border-radius:10px;padding:14px 16px;margin-bottom:14px;display:flex;align-items:center;gap:14px;}
@@ -142,6 +146,7 @@ input.nom-fi{width:50px;font-family:var(--mono);}
 <div id="main-wrap" style="display:none">
   <div class="page-title"><span data-i18n="tl_title">🥃 試飲達成リスト</span>
     <span class="style-sw">（<button type="button" class="sw-opt on" id="sw-straight" onclick="setStyleMode('straight')" data-i18n="tl_straight">ストレート</button><span class="sw-sep">/</span><button type="button" class="sw-opt" id="sw-soda" onclick="setStyleMode('soda')" data-i18n="tl_soda">ソーダ割り</button>）</span>
+    <span class="style-sw">（<button type="button" class="sw-opt on" id="sc-std" onclick="setScope('std')" data-i18n="tl_scope_std">定番品</button><span class="sw-sep">/</span><button type="button" class="sw-opt" id="sc-all" onclick="setScope('all')" data-i18n="tl_scope_all">すべて</button>）</span>
   </div>
 
   <div class="ach-bar">
@@ -250,6 +255,9 @@ function tt(k,f){ try{ if(window.I18N&&I18N.t){ var r=I18N.t(k); return (r===k&&
 var bottles=[], brands={}, drunkIds=new Set(), japanIds=new Set();
 // 試飲スタイル別の試飲済みセット。drunkIds は表示中スタイル（styleMode）のセットを指す。
 var drunkStraight=new Set(), drunkSoda=new Set(), styleMode='straight';
+// 定番品判定（production=0 かつ 提供中）。bottles は全銘柄（定番品＋非定番品）。集計範囲 scope: 'std'=定番品 / 'all'=すべて
+function isStd(b){ return String(b.production==null?'0':b.production)==='0'&&b.servingStatus!==1&&b.servingStatus!=='1'; }
+var scope='std';
 // classId は2桁（カテゴリ1桁 + クラス1桁）。2桁目でB/J/R/A/X判定（menu/home_order準拠）。
 // 100%アガベ(カテゴリ0)は 01〜05、Mixto(カテゴリ1)は 11〜15 のため、
 // 2桁目（クラス桁）で判定しないと Mixto がすべて「?」になる。
@@ -329,10 +337,9 @@ async function load(user){
   }
   if(!mid){ document.getElementById('grid').innerHTML='<div class="empty">'+esc(tt('tl_no_member','会員情報が見つかりません'))+'</div>'; return; }
 
-  // ボトルマスタ（定番品）
-  var bsnap=await db.collection('bottles').where('production','==','0').get();
+  // ボトルマスタ（全銘柄。定番品／非定番品は描画時に isStd で分ける）
+  var bsnap=await db.collection('bottles').get();
   bottles=bsnap.docs.map(function(d){return Object.assign({id:d.id},d.data());})
-    .filter(function(b){return b.servingStatus!==1&&b.servingStatus!=='1';})
     .sort(function(a,b){
       var ca=clsDigit(a)||'9',cb=clsDigit(b)||'9';
       if(ca!==cb)return ca.localeCompare(cb);
@@ -409,45 +416,34 @@ async function load(user){
   // （試飲分析 admin_tasting_stats.html も商品名で束ねているため、それと揃える）
   function nameKey(x){ var nm=x&&(x.bottleEsBase||x.bottleEs||x.bottleEn||x.bottleJaBase||x.bottleJa); return nm?String(nm).trim().toLowerCase().replace(/\s+/g,' '):''; }
   var name2b={};
-  bottles.forEach(function(b){ var k=nameKey(b); if(k&&!name2b[k]) name2b[k]=b.id; });
+  // 同名があれば定番品を優先
+  bottles.filter(isStd).concat(bottles.filter(function(b){return !isStd(b);})).forEach(function(b){ var k=nameKey(b); if(k&&!name2b[k]) name2b[k]=b.id; });
   function resolveBd(id){
     var bid=bd2b[id];
-    if(bid&&bottleThreshold[bid]!==undefined) return bid;   // 定番マスタに直接一致
+    if(bid&&bottleThreshold[bid]!==undefined) return bid;   // マスタに直接一致
     var k=nameKey(bdDocs[id]);
     if(k&&name2b[k]) return name2b[k];                         // 商品名で一致
     return null;
   }
 
   // 銘柄ID別に合計し、最低試飲量（5ml/10ml）以上を試飲済みとする。
-  // 定番品（このリストの対象）に当たらなかった銘柄は offList に数える（試飲分析との差の内訳表示用）。
   function toDrunk(bdQty,extra){
-    var byB={}, off={};
+    var byB={};
     Object.keys(bdQty).forEach(function(id){
       var bid=resolveBd(id);
       if(bid) byB[bid]=(byB[bid]||0)+bdQty[id];
-      else off[nameKey(bdDocs[id])||bd2b[id]||id]=1;
     });
     Object.keys(extra||{}).forEach(function(bid){
       if(bottleThreshold[bid]!==undefined) byB[bid]=(byB[bid]||0)+extra[bid];
-      else off[bid]=1;
     });
     var set=new Set();
     Object.keys(byB).forEach(function(bid){
       if(byB[bid]>=bottleThreshold[bid]) set.add(bid);
     });
-    set.offList=Object.keys(off).length;
     return set;
   }
   drunkStraight=toDrunk(bdQtyS);
   drunkSoda=toDrunk(bdQtyO,mQtyO);
-  // 管理者プレビュー時は、試飲分析の銘柄数との差（定番外の銘柄数）を表示
-  if(_previewId&&mid===_previewId){
-    var _n=document.createElement('div');
-    _n.id='offlist-note';
-    _n.style.cssText='font-size:11px;color:var(--ink3);margin:-8px 0 12px;';
-    _n.textContent='※管理者向け: このリストは定番品のみが対象です。定番外の銘柄（限定品・提供終了品など）の試飲は ストレート '+drunkStraight.offList+' 銘柄 ／ ソーダ割り '+drunkSoda.offList+' 銘柄 あり、試飲分析の銘柄数にはこれらも含まれます。';
-    var _pt=document.querySelector('.page-title'); _pt.parentNode.insertBefore(_n,_pt.nextSibling);
-  }
   drunkIds=(styleMode==='soda')?drunkSoda:drunkStraight;
 
   render();
@@ -460,6 +456,15 @@ function setStyleMode(m){
   document.getElementById('sw-straight').classList.toggle('on',m==='straight');
   document.getElementById('sw-soda').classList.toggle('on',m==='soda');
   drunkIds=(m==='soda')?drunkSoda:drunkStraight;
+  if(bottles&&bottles.length) render();
+}
+
+// 定番品／すべて 切替（件数集計の範囲）
+function setScope(m){
+  if(m===scope) return;
+  scope=m;
+  document.getElementById('sc-std').classList.toggle('on',m==='std');
+  document.getElementById('sc-all').classList.toggle('on',m==='all');
   if(bottles&&bottles.length) render();
 }
 
@@ -496,6 +501,9 @@ function render(){
   if(add!=='') list=list.filter(function(b){return String(b.additive||'0')===add;});
   if(japan) list=list.filter(function(b){return japanIds.has(b.id);});
 
+  // 件数集計は 定番品/すべて の選択に従う
+  var listAll=list;
+  if(scope==='std') list=list.filter(isStd);
   // 達成率（試飲フィルター前）
   var drunkCount=list.filter(function(b){return drunkIds.has(b.id);}).length;
   var tot=list.length;
@@ -529,7 +537,8 @@ function render(){
     }).join('');
   }
 
-  // 試飲フィルター
+  // 試飲フィルター（表示は定番品・非定番品の両方）
+  list=listAll;
   if(drunkF==='0') list=list.filter(function(b){return !drunkIds.has(b.id);});
   if(drunkF==='1') list=list.filter(function(b){return drunkIds.has(b.id);});
 
@@ -551,28 +560,39 @@ function render(){
   });
 
   var grid=document.getElementById('grid');
-  if(!list.length){grid.innerHTML='<div class="empty">'+esc(tt('tl_no_match','該当なし'))+'</div>';return;}
+  // 定番品・非定番品をそれぞれ並び替え済みのまま分けて表示（混在させない）
+  var stdList=list.filter(isStd), offList=list.filter(function(b){return !isStd(b);});
+  function secHead(label,arr,cls){
+    var n=arr.filter(function(b){return drunkIds.has(b.id);}).length;
+    return '<div class="sec-h'+(cls?' '+cls:'')+'">'+esc(label)+'<span class="sec-n">'+n+' / '+arr.length+'</span></div>';
+  }
+  function cards(arr){
+    if(!arr.length) return '<div class="empty">'+esc(tt('tl_no_match','該当なし'))+'</div>';
+    return arr.map(cardHtml).join('');
+  }
+  grid.innerHTML=secHead(tt('tl_sec_std','【定番品】'),stdList)+cards(stdList)
+    +secHead(tt('tl_sec_off','【非定番品】'),offList,'sec-off')+cards(offList);
+}
 
-  grid.innerHTML=list.map(function(b){
-    var d=drunkIds.has(b.id);
-    var clsCode=String(b.classId||'');
-    var cd=clsDigit(b);
-    var cl=CLS[cd]||'?';
-    // バッジ色/形はカテゴリ+クラスで決定（b0X=100%アガベ・角丸／b1X=Mixto・角）
-    var badgeCls='cls-badge b'+(clsCode.charAt(0)||'0')+(cd||'0');
-    var br=brands[b.brandId];
-    var brName=br?(br.brandEs||br.brandJa||''):'';
-    var nom4=(b.brandId||'').slice(0,4);
-    var abvS=b.abv?parseFloat(b.abv).toFixed(1)+'%':'';
-    var addS=String(b.additive||'0')==='0'?tt('tl_no_additive','無添加'):(String(b.additive)==='1'?tt('tl_additive','添加'):'');
-    var meta=[abvS,addS].filter(Boolean).join(' · ');
-    var es=b.bottleEs||b.bottleJa||b.id;
-    return '<div class="card'+(d?' drunk':'')+' cls-'+clsCode+'">'
-      +'<div class="name"><span class="'+badgeCls+'">'+cl+'</span>'+esc(es)+(d?' ✓':'')+'</div>'
-      +(brName?'<div class="sub">'+esc(brName)+(nom4?' NOM'+nom4:'')+'</div>':'')
-      +(meta?'<div class="sub">'+esc(meta)+'</div>':'')
-    +'</div>';
-  }).join('');
+function cardHtml(b){
+  var d=drunkIds.has(b.id);
+  var clsCode=String(b.classId||'');
+  var cd=clsDigit(b);
+  var cl=CLS[cd]||'?';
+  // バッジ色/形はカテゴリ+クラスで決定（b0X=100%アガベ・角丸／b1X=Mixto・角）
+  var badgeCls='cls-badge b'+(clsCode.charAt(0)||'0')+(cd||'0');
+  var br=brands[b.brandId];
+  var brName=br?(br.brandEs||br.brandJa||''):'';
+  var nom4=(b.brandId||'').slice(0,4);
+  var abvS=b.abv?parseFloat(b.abv).toFixed(1)+'%':'';
+  var addS=String(b.additive||'0')==='0'?tt('tl_no_additive','無添加'):(String(b.additive)==='1'?tt('tl_additive','添加'):'');
+  var meta=[abvS,addS].filter(Boolean).join(' · ');
+  var es=b.bottleEs||b.bottleJa||b.id;
+  return '<div class="card'+(d?' drunk':'')+' cls-'+clsCode+'">'
+    +'<div class="name"><span class="'+badgeCls+'">'+cl+'</span>'+esc(es)+(d?' ✓':'')+'</div>'
+    +(brName?'<div class="sub">'+esc(brName)+(nom4?' NOM'+nom4:'')+'</div>':'')
+    +(meta?'<div class="sub">'+esc(meta)+'</div>':'')
+  +'</div>';
 }
 
 
@@ -590,7 +610,8 @@ var TASTINGLOG_I18N={
     tl_k_cls:'クラス', tl_k_brand:'ブランド', tl_k_abv:'度数', tl_k_price:'単価',
     tl_class:'クラス', tl_abv:'度数', tl_add_lbl:'添', tl_tasted:'試飲', tl_domestic:'国内',
     tl_all:'全', tl_normal:'通常', tl_opt_none:'無', tl_opt_yes:'有', tl_undone:'未', tl_done:'済',
-    tl_no_additive:'無添加', tl_additive:'添加', tl_straight:'ストレート', tl_soda:'ソーダ割り' },
+    tl_no_additive:'無添加', tl_additive:'添加', tl_straight:'ストレート', tl_soda:'ソーダ割り',
+    tl_scope_std:'定番品', tl_scope_all:'すべて', tl_sec_std:'【定番品】', tl_sec_off:'【非定番品】' },
   en:{
     tl_back:'🏯 My Dojo', tl_top:'🏠 TOP', tl_title:'🥃 Tasting checklist', tl_logout:'Log out',
     tl_login_h:'Please log in', tl_ph_email:'Email', tl_ph_pw:'Password', tl_login_btn:'Log in',
@@ -601,7 +622,8 @@ var TASTINGLOG_I18N={
     tl_k_cls:'Class', tl_k_brand:'Brand', tl_k_abv:'ABV', tl_k_price:'Price',
     tl_class:'Class', tl_abv:'ABV', tl_add_lbl:'Add.', tl_tasted:'Tasted', tl_domestic:'Domestic',
     tl_all:'All', tl_normal:'Normal', tl_opt_none:'No', tl_opt_yes:'Yes', tl_undone:'Not yet', tl_done:'Done',
-    tl_no_additive:'Additive-free', tl_additive:'With additives', tl_straight:'Neat', tl_soda:'With soda' },
+    tl_no_additive:'Additive-free', tl_additive:'With additives', tl_straight:'Neat', tl_soda:'With soda',
+    tl_scope_std:'Standard', tl_scope_all:'All', tl_sec_std:'[Standard]', tl_sec_off:'[Non-standard]' },
   es:{
     tl_back:'🏯 Mi Dojo', tl_top:'🏠 INICIO', tl_title:'🥃 Lista de degustación', tl_logout:'Cerrar sesión',
     tl_login_h:'Inicia sesión', tl_ph_email:'Correo electrónico', tl_ph_pw:'Contraseña', tl_login_btn:'Entrar',
@@ -612,7 +634,8 @@ var TASTINGLOG_I18N={
     tl_k_cls:'Clase', tl_k_brand:'Marca', tl_k_abv:'Grad.', tl_k_price:'Precio',
     tl_class:'Clase', tl_abv:'Grad.', tl_add_lbl:'Adit.', tl_tasted:'Cata', tl_domestic:'Nacional',
     tl_all:'Todo', tl_normal:'Normal', tl_opt_none:'No', tl_opt_yes:'Sí', tl_undone:'Falta', tl_done:'Hecho',
-    tl_no_additive:'Sin aditivos', tl_additive:'Con aditivos', tl_straight:'Solo', tl_soda:'Con soda' }
+    tl_no_additive:'Sin aditivos', tl_additive:'Con aditivos', tl_straight:'Solo', tl_soda:'Con soda',
+    tl_scope_std:'Estándar', tl_scope_all:'Todo', tl_sec_std:'[Estándar]', tl_sec_off:'[No estándar]' }
 };
 if(window.I18N) I18N.extend(TASTINGLOG_I18N);
 // 言語切替時、カード（無添加 等の動的テキスト）を再描画
