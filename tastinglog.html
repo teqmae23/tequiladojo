@@ -32,7 +32,12 @@ body{background:var(--cream);color:var(--ink);font-family:var(--sans);font-size:
 
 /* メイン */
 #main-wrap{padding:16px;max-width:640px;margin:0 auto;}
-.page-title{font-size:18px;font-weight:700;padding:4px 0 14px;border-bottom:2px solid var(--border2);margin-bottom:14px;}
+.page-title{font-size:18px;font-weight:700;padding:4px 0 14px;border-bottom:2px solid var(--border2);margin-bottom:14px;display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;}
+/* ストレート／ソーダ割り 切替（選択中=太字・他方=クリックで選択） */
+.style-sw{font-size:13px;font-weight:400;color:var(--ink3);white-space:nowrap;}
+.style-sw .sw-opt{background:none;border:none;padding:0 2px;font:inherit;font-size:13px;font-weight:400;color:var(--gold-d);cursor:pointer;text-decoration:underline;text-underline-offset:2px;}
+.style-sw .sw-opt.on{font-weight:700;color:var(--ink);cursor:default;text-decoration:none;}
+.style-sw .sw-sep{margin:0 2px;}
 
 /* 達成率 */
 .ach-bar{background:#fff;border:1px solid var(--border);border-radius:10px;padding:14px 16px;margin-bottom:14px;display:flex;align-items:center;gap:14px;}
@@ -135,7 +140,9 @@ input.nom-fi{width:50px;font-family:var(--mono);}
 
 <!-- メイン -->
 <div id="main-wrap" style="display:none">
-  <div class="page-title" data-i18n="tl_title">🥃 試飲ログ</div>
+  <div class="page-title"><span data-i18n="tl_title">🥃 試飲ログ</span>
+    <span class="style-sw">（<button type="button" class="sw-opt on" id="sw-straight" onclick="setStyleMode('straight')" data-i18n="tl_straight">ストレート</button><span class="sw-sep">/</span><button type="button" class="sw-opt" id="sw-soda" onclick="setStyleMode('soda')" data-i18n="tl_soda">ソーダ割り</button>）</span>
+  </div>
 
   <div class="ach-bar">
     <div>
@@ -241,6 +248,8 @@ var db=firebase.firestore();
 function tt(k,f){ try{ if(window.I18N&&I18N.t){ var r=I18N.t(k); return (r===k&&f!=null)?f:r; } }catch(e){} return f; }
 
 var bottles=[], brands={}, drunkIds=new Set(), japanIds=new Set();
+// 試飲スタイル別の試飲済みセット。drunkIds は表示中スタイル（styleMode）のセットを指す。
+var drunkStraight=new Set(), drunkSoda=new Set(), styleMode='straight';
 // classId は2桁（カテゴリ1桁 + クラス1桁）。2桁目でB/J/R/A/X判定（menu/home_order準拠）。
 // 100%アガベ(カテゴリ0)は 01〜05、Mixto(カテゴリ1)は 11〜15 のため、
 // 2桁目（クラス桁）で判定しないと Mixto がすべて「?」になる。
@@ -349,49 +358,79 @@ async function load(user){
     bottleThreshold[b.id]=(b.minTasting===1||b.minTasting==='1')?5:10;
   });
 
-  // 注文→bottleDataId別 qty合計
-  var bdQty={};
-  (_act.orders||[]).forEach(function(o){
-    if((o.productType==='tequila'||o.productType==='other')&&(o.productCode||o.productId)){
+  // 注文を「ストレート」「ソーダ割り」に分けて qty(ml) を合計（判定は admin_tasting_stats.html と同一）
+  //  ストレート = テキーラ単品注文（ソーダ代 misc:SODA が同じ orderGroupId に無いもの）
+  //  ソーダ割り = テキーラベースのカクテル注文（baseSpiritMl）＋ ソーダ代が同グループに付いたテキーラ単品（オンライン奢りのソーダ指定）
+  var orders=_act.orders||[];
+  var sodaGroups={};
+  orders.forEach(function(o){
+    if(String(o.productType)==='misc'&&String(o.productCode||'').toUpperCase()==='SODA'&&o.orderGroupId) sodaGroups[o.orderGroupId]=1;
+  });
+  var bdQtyS={}, bdQtyO={}, mQtyO={}; // bottleDataId別（ストレート/ソーダ）、銘柄マスタID別（ソーダ: baseBottleId）
+  orders.forEach(function(o){
+    var pt=String(o.productType||'');
+    if((pt==='tequila'||pt==='other')&&(o.productCode||o.productId)){
       var bdId=o.productCode||o.productId;
-      bdQty[bdId]=(bdQty[bdId]||0)+(parseInt(o.qty)||0);
-    }else if(o.productType==='cocktail'&&o.baseProductCode){
-      // カクテルはベースのお酒（baseProductCode）の消費mlを加算
-      bdQty[o.baseProductCode]=(bdQty[o.baseProductCode]||0)+(parseInt(o.baseSpiritMl)||0);
+      var q=parseInt(o.qty)||0;
+      if(pt==='tequila'&&o.orderGroupId&&sodaGroups[o.orderGroupId]) bdQtyO[bdId]=(bdQtyO[bdId]||0)+q;
+      else bdQtyS[bdId]=(bdQtyS[bdId]||0)+q;
+    }else if(pt==='cocktail'){
+      if(String(o.baseProductType||'')==='other') return; // 他酒ベースは対象外
+      var ml=parseInt(o.baseSpiritMl)||0;
+      var bb=(o.baseBottleId!=null&&String(o.baseBottleId)!=='')?String(o.baseBottleId):'';
+      if(/^\d{12}$/.test(bb)) mQtyO[bb]=(mQtyO[bb]||0)+ml;          // 銘柄マスタIDを優先
+      else if(o.baseProductCode) bdQtyO[o.baseProductCode]=(bdQtyO[o.baseProductCode]||0)+ml; // 開栓個体ID
     }
   });
-  var bdIds=new Set(Object.keys(bdQty));
 
-  // bottleData全件→drunkIds + japanIds
-  drunkIds=new Set();
+  // bottleData全件 → japanIds（importType==="0"）＋ 個体ID→銘柄ID の対応表
   japanIds=new Set();
-  // 全bottleDataを取得してjapanIds（importType==="0"）を収集
+  var bd2b={};
   try{
     var allBdSnap=await db.collection('bottleData').get();
     allBdSnap.forEach(function(d){
       var bd=d.data();
       if(!bd.bottleId) return;
+      bd2b[d.id]=bd.bottleId;
       if(String(bd.importType||'0')==='0') japanIds.add(bd.bottleId);
     });
   }catch(e){}
-  // drunkIds: qty >= 最低試飲量
-  if(bdIds.size){
-    var arr=[...bdIds];
-    for(var j=0;j<arr.length;j+=10){
-      try{
-        var bds=await db.collection('bottleData').where(firebase.firestore.FieldPath.documentId(),'in',arr.slice(j,j+10)).get();
-        bds.forEach(function(d){
-          var bd=d.data();
-          if(!bd.bottleId) return;
-          var qty=bdQty[d.id]||0;
-          var threshold=bottleThreshold[bd.bottleId]!==undefined?bottleThreshold[bd.bottleId]:10;
-          if(qty>=threshold) drunkIds.add(bd.bottleId);
-        });
-      }catch(e){}
-    }
+  // 全件取得に失敗した等で対応表に無い個体IDは個別に取得
+  var need=[...new Set(Object.keys(bdQtyS).concat(Object.keys(bdQtyO)))].filter(function(id){return !bd2b[id];});
+  for(var j=0;j<need.length;j+=10){
+    try{
+      var bds=await db.collection('bottleData').where(firebase.firestore.FieldPath.documentId(),'in',need.slice(j,j+10)).get();
+      bds.forEach(function(d){ var bd=d.data(); if(bd.bottleId) bd2b[d.id]=bd.bottleId; });
+    }catch(e){}
   }
 
+  // 銘柄ID別に合計し、最低試飲量（5ml/10ml）以上を試飲済みとする
+  function toDrunk(bdQty,extra){
+    var byB={};
+    Object.keys(bdQty).forEach(function(id){ var bid=bd2b[id]; if(bid) byB[bid]=(byB[bid]||0)+bdQty[id]; });
+    Object.keys(extra||{}).forEach(function(bid){ byB[bid]=(byB[bid]||0)+extra[bid]; });
+    var set=new Set();
+    Object.keys(byB).forEach(function(bid){
+      var threshold=bottleThreshold[bid]!==undefined?bottleThreshold[bid]:10;
+      if(byB[bid]>=threshold) set.add(bid);
+    });
+    return set;
+  }
+  drunkStraight=toDrunk(bdQtyS);
+  drunkSoda=toDrunk(bdQtyO,mQtyO);
+  drunkIds=(styleMode==='soda')?drunkSoda:drunkStraight;
+
   render();
+}
+
+// ストレート／ソーダ割り 切替
+function setStyleMode(m){
+  if(m===styleMode) return;
+  styleMode=m;
+  document.getElementById('sw-straight').classList.toggle('on',m==='straight');
+  document.getElementById('sw-soda').classList.toggle('on',m==='soda');
+  drunkIds=(m==='soda')?drunkSoda:drunkStraight;
+  if(bottles&&bottles.length) render();
 }
 
 function setView(v){
@@ -521,7 +560,7 @@ var TASTINGLOG_I18N={
     tl_k_cls:'クラス', tl_k_brand:'ブランド', tl_k_abv:'度数', tl_k_price:'単価',
     tl_class:'クラス', tl_abv:'度数', tl_add_lbl:'添', tl_tasted:'試飲', tl_domestic:'国内',
     tl_all:'全', tl_normal:'通常', tl_opt_none:'無', tl_opt_yes:'有', tl_undone:'未', tl_done:'済',
-    tl_no_additive:'無添加', tl_additive:'添加' },
+    tl_no_additive:'無添加', tl_additive:'添加', tl_straight:'ストレート', tl_soda:'ソーダ割り' },
   en:{
     tl_back:'🏯 My Dojo', tl_top:'🏠 TOP', tl_title:'🥃 Tasting log', tl_logout:'Log out',
     tl_login_h:'Please log in', tl_ph_email:'Email', tl_ph_pw:'Password', tl_login_btn:'Log in',
@@ -532,7 +571,7 @@ var TASTINGLOG_I18N={
     tl_k_cls:'Class', tl_k_brand:'Brand', tl_k_abv:'ABV', tl_k_price:'Price',
     tl_class:'Class', tl_abv:'ABV', tl_add_lbl:'Add.', tl_tasted:'Tasted', tl_domestic:'Domestic',
     tl_all:'All', tl_normal:'Normal', tl_opt_none:'No', tl_opt_yes:'Yes', tl_undone:'Not yet', tl_done:'Done',
-    tl_no_additive:'Additive-free', tl_additive:'With additives' },
+    tl_no_additive:'Additive-free', tl_additive:'With additives', tl_straight:'Neat', tl_soda:'With soda' },
   es:{
     tl_back:'🏯 Mi Dojo', tl_top:'🏠 INICIO', tl_title:'🥃 Registro de degustación', tl_logout:'Cerrar sesión',
     tl_login_h:'Inicia sesión', tl_ph_email:'Correo electrónico', tl_ph_pw:'Contraseña', tl_login_btn:'Entrar',
@@ -543,7 +582,7 @@ var TASTINGLOG_I18N={
     tl_k_cls:'Clase', tl_k_brand:'Marca', tl_k_abv:'Grad.', tl_k_price:'Precio',
     tl_class:'Clase', tl_abv:'Grad.', tl_add_lbl:'Adit.', tl_tasted:'Cata', tl_domestic:'Nacional',
     tl_all:'Todo', tl_normal:'Normal', tl_opt_none:'No', tl_opt_yes:'Sí', tl_undone:'Falta', tl_done:'Hecho',
-    tl_no_additive:'Sin aditivos', tl_additive:'Con aditivos' }
+    tl_no_additive:'Sin aditivos', tl_additive:'Con aditivos', tl_straight:'Solo', tl_soda:'Con soda' }
 };
 if(window.I18N) I18N.extend(TASTINGLOG_I18N);
 // 言語切替時、カード（無添加 等の動的テキスト）を再描画
