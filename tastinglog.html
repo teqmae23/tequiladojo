@@ -374,8 +374,21 @@ async function load(user){
     if(String(o.productType)==='misc'&&String(o.productCode||'').toUpperCase()==='SODA'&&o.orderGroupId) sodaGroups[o.orderGroupId]=1;
   });
   var bdQtyS={}, bdQtyO={}, mQtyO={}; // bottleDataId別（ストレート/ソーダ）、銘柄マスタID別（ソーダ: baseBottleId）
+  // 試飲分析と同じ除外条件:
+  //  ・支払のみの奢り(isGiftPayer)=本人は飲んでいない
+  //  ・提供済み(served=2 ブラインド提供 / 3 提供済)以外（未提供・キャンセル）
+  //  ・注文日なし／テスト運用期間(2026/5/26以前, orderDate<= '260526')
+  var TEST_CUTOFF='260526', exCnt={gift:0,unserved:0,test:0};
+  function excluded(o){
+    if(o.isGiftPayer===true){ exCnt.gift++; return true; }
+    var sv=Number(o.served); if(sv!==2&&sv!==3){ exCnt.unserved++; return true; }
+    var od=String(o.orderDate||''); if(od.length>=10) od=od.slice(2).replace(/-/g,'');
+    if(!od||od<=TEST_CUTOFF){ exCnt.test++; return true; }
+    return false;
+  }
   orders.forEach(function(o){
     var pt=String(o.productType||'');
+    if((pt==='tequila'||pt==='cocktail')&&excluded(o)) return;
     if(pt==='tequila'&&(o.productCode||o.productId)){ // 他酒(other)は対象外
       var bdId=o.productCode||o.productId;
       var q=parseInt(o.qty)||0;
@@ -445,6 +458,7 @@ async function load(user){
   drunkStraight=toDrunk(bdQtyS);
   drunkSoda=toDrunk(bdQtyO,mQtyO);
   drunkIds=(styleMode==='soda')?drunkSoda:drunkStraight;
+  if(_previewId&&mid===_previewId) console.info('[試飲達成リスト] 集計から除外した注文: 奢り支払',exCnt.gift,'/ 未提供',exCnt.unserved,'/ 日付なし・テスト期間',exCnt.test);
 
   render();
 }
