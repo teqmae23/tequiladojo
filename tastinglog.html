@@ -369,10 +369,10 @@ async function load(user){
   var bdQtyS={}, bdQtyO={}, mQtyO={}; // bottleDataId別（ストレート/ソーダ）、銘柄マスタID別（ソーダ: baseBottleId）
   orders.forEach(function(o){
     var pt=String(o.productType||'');
-    if((pt==='tequila'||pt==='other')&&(o.productCode||o.productId)){
+    if(pt==='tequila'&&(o.productCode||o.productId)){ // 他酒(other)は対象外
       var bdId=o.productCode||o.productId;
       var q=parseInt(o.qty)||0;
-      if(pt==='tequila'&&o.orderGroupId&&sodaGroups[o.orderGroupId]) bdQtyO[bdId]=(bdQtyO[bdId]||0)+q;
+      if(o.orderGroupId&&sodaGroups[o.orderGroupId]) bdQtyO[bdId]=(bdQtyO[bdId]||0)+q;
       else bdQtyS[bdId]=(bdQtyS[bdId]||0)+q;
     }else if(pt==='cocktail'){
       if(String(o.baseProductType||'')==='other') return; // 他酒ベースは対象外
@@ -385,39 +385,69 @@ async function load(user){
 
   // bottleData全件 → japanIds（importType==="0"）＋ 個体ID→銘柄ID の対応表
   japanIds=new Set();
-  var bd2b={};
+  var bd2b={}, bdDocs={};
   try{
     var allBdSnap=await db.collection('bottleData').get();
     allBdSnap.forEach(function(d){
       var bd=d.data();
+      bdDocs[d.id]=bd;
       if(!bd.bottleId) return;
       bd2b[d.id]=bd.bottleId;
       if(String(bd.importType||'0')==='0') japanIds.add(bd.bottleId);
     });
   }catch(e){}
   // 全件取得に失敗した等で対応表に無い個体IDは個別に取得
-  var need=[...new Set(Object.keys(bdQtyS).concat(Object.keys(bdQtyO)))].filter(function(id){return !bd2b[id];});
+  var need=[...new Set(Object.keys(bdQtyS).concat(Object.keys(bdQtyO)))].filter(function(id){return !bdDocs[id];});
   for(var j=0;j<need.length;j+=10){
     try{
       var bds=await db.collection('bottleData').where(firebase.firestore.FieldPath.documentId(),'in',need.slice(j,j+10)).get();
-      bds.forEach(function(d){ var bd=d.data(); if(bd.bottleId) bd2b[d.id]=bd.bottleId; });
+      bds.forEach(function(d){ var bd=d.data(); bdDocs[d.id]=bd; if(bd.bottleId) bd2b[d.id]=bd.bottleId; });
     }catch(e){}
   }
 
-  // 銘柄ID別に合計し、最低試飲量（5ml/10ml）以上を試飲済みとする
+  // 個体(bottleData)の bottleId が未設定/定番マスタに無い場合は、商品名で定番マスタに突き合わせる
+  // （試飲分析 admin_tasting_stats.html も商品名で束ねているため、それと揃える）
+  function nameKey(x){ var nm=x&&(x.bottleEsBase||x.bottleEs||x.bottleEn||x.bottleJaBase||x.bottleJa); return nm?String(nm).trim().toLowerCase().replace(/\s+/g,' '):''; }
+  var name2b={};
+  bottles.forEach(function(b){ var k=nameKey(b); if(k&&!name2b[k]) name2b[k]=b.id; });
+  function resolveBd(id){
+    var bid=bd2b[id];
+    if(bid&&bottleThreshold[bid]!==undefined) return bid;   // 定番マスタに直接一致
+    var k=nameKey(bdDocs[id]);
+    if(k&&name2b[k]) return name2b[k];                         // 商品名で一致
+    return null;
+  }
+
+  // 銘柄ID別に合計し、最低試飲量（5ml/10ml）以上を試飲済みとする。
+  // 定番品（このリストの対象）に当たらなかった銘柄は offList に数える（試飲分析との差の内訳表示用）。
   function toDrunk(bdQty,extra){
-    var byB={};
-    Object.keys(bdQty).forEach(function(id){ var bid=bd2b[id]; if(bid) byB[bid]=(byB[bid]||0)+bdQty[id]; });
-    Object.keys(extra||{}).forEach(function(bid){ byB[bid]=(byB[bid]||0)+extra[bid]; });
+    var byB={}, off={};
+    Object.keys(bdQty).forEach(function(id){
+      var bid=resolveBd(id);
+      if(bid) byB[bid]=(byB[bid]||0)+bdQty[id];
+      else off[nameKey(bdDocs[id])||bd2b[id]||id]=1;
+    });
+    Object.keys(extra||{}).forEach(function(bid){
+      if(bottleThreshold[bid]!==undefined) byB[bid]=(byB[bid]||0)+extra[bid];
+      else off[bid]=1;
+    });
     var set=new Set();
     Object.keys(byB).forEach(function(bid){
-      var threshold=bottleThreshold[bid]!==undefined?bottleThreshold[bid]:10;
-      if(byB[bid]>=threshold) set.add(bid);
+      if(byB[bid]>=bottleThreshold[bid]) set.add(bid);
     });
+    set.offList=Object.keys(off).length;
     return set;
   }
   drunkStraight=toDrunk(bdQtyS);
   drunkSoda=toDrunk(bdQtyO,mQtyO);
+  // 管理者プレビュー時は、試飲分析の銘柄数との差（定番外の銘柄数）を表示
+  if(_previewId&&mid===_previewId){
+    var _n=document.createElement('div');
+    _n.id='offlist-note';
+    _n.style.cssText='font-size:11px;color:var(--ink3);margin:-8px 0 12px;';
+    _n.textContent='※管理者向け: このリストは定番品のみが対象です。定番外の銘柄（限定品・提供終了品など）の試飲は ストレート '+drunkStraight.offList+' 銘柄 ／ ソーダ割り '+drunkSoda.offList+' 銘柄 あり、試飲分析の銘柄数にはこれらも含まれます。';
+    var _pt=document.querySelector('.page-title'); _pt.parentNode.insertBefore(_n,_pt.nextSibling);
+  }
   drunkIds=(styleMode==='soda')?drunkSoda:drunkStraight;
 
   render();
