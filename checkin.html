@@ -449,7 +449,7 @@ select.fs{appearance:none;background-image:url("data:image/svg+xml,%3Csvg xmlns=
       <div class="frow" style="margin-bottom:10px;margin-top:10px">
         <div class="fg" style="margin-bottom:0">
           <label class="fl">会計方法</label>
-          <select class="fs" id="co-payment" onchange="toggleCardSection();recalcDepTab()">
+          <select class="fs" id="co-payment" onchange="onPaymentChange()">
             <option value="0">0: 現金</option>
             <option value="2">2: カード</option>
             <option value="1">1: PayPay</option>
@@ -504,7 +504,7 @@ select.fs{appearance:none;background-image:url("data:image/svg+xml,%3Csvg xmlns=
           </div>
         </div>
         <div style="display:flex;flex-direction:column;gap:6px">
-          <label style="display:flex;align-items:center;gap:6px;font-size:13px;cursor:pointer"><input type="checkbox" id="co-tab-mode" onchange="recalcDepTab()" style="width:16px;height:16px"> ツケ払い（今回の会計を未収にする）</label>
+          <label style="display:flex;align-items:center;gap:6px;font-size:13px;cursor:pointer"><input type="checkbox" id="co-tab-mode" onchange="onTabModeToggle()" style="width:16px;height:16px"> ツケ払い（今回の会計を未収にする）</label>
           <div id="co-tab-settle-wrap" style="display:none;align-items:center;gap:6px;flex-wrap:wrap">
             <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:13px"><input type="checkbox" id="co-tab-settle-chk" onchange="onTabSettleToggle()" style="width:16px;height:16px"> ツケ残高 <b id="co-tab-balance" style="color:var(--red)">¥0</b> を清算</label>
             <input type="number" id="co-tab-settle" min="0" value="0" style="width:96px;padding:6px 8px;border:1px solid var(--border2);border-radius:var(--r);font-size:13px;text-align:right" oninput="recalcDepTab()">
@@ -2684,8 +2684,27 @@ function onTabSettleToggle(){
   g('co-tab-settle').value=(chk&&chk.checked)?(m?Number(m.tabBalance||0):0):'0';
   recalcDepTab();
 }
+// 会計方法「5: ツケ」と「ツケ払い」チェックは同じ意味。どちらで選んでもツケ履歴・ツケ残高に計上されるよう同期する
+// （以前は会計方法だけ「ツケ」にすると来場の支払方法だけが5になり、ツケ履歴・残高に載らなかった）
+function onPaymentChange(){
+  var cb=g('co-tab-mode');
+  if(cb){
+    if(gv('co-payment')==='5') cb.checked=true;
+    else if(cb.checked) cb.checked=false;
+  }
+  toggleCardSection(); recalcDepTab();
+}
+function onTabModeToggle(){
+  var cb=g('co-tab-mode'), sel=g('co-payment');
+  if(cb&&sel){
+    if(cb.checked) sel.value='5';
+    else if(sel.value==='5') sel.value='0';
+  }
+  toggleCardSection(); recalcDepTab();
+}
 function recalcDepTab(){
   var sec=g('dep-tab-section');
+  if(gv('co-payment')==='5' && g('co-tab-mode')) g('co-tab-mode').checked=true;
   if(!sec||sec.style.display==='none'){ _depTabOk=true; refreshSaveButton(); return; }
   var m=_currentPayer();
   var depBal=m?Number(m.depositBalance||0):0;
@@ -2727,7 +2746,7 @@ function _gatherDepTab(){
   var payerVk=g('co-payer')?g('co-payer').value:'';
   var v=cache.visits.find(function(x){return x.id===payerVk;});
   var grand=_grandNow();
-  var tabMode=g('co-tab-mode').checked;
+  var tabMode=g('co-tab-mode').checked||gv('co-payment')==='5';
   var depPay=tabMode?0:Math.min(grand,Math.max(0,parseInt(g('co-dep-pay').value)||0));
   var depAdd=Math.max(0,parseInt(g('co-dep-add').value)||0);
   var settleOn=g('co-tab-settle-chk')&&g('co-tab-settle-chk').checked;
@@ -2737,7 +2756,7 @@ function _gatherDepTab(){
           grand:grand, depPay:depPay, depAdd:depAdd, tabMode:tabMode, tabSettle:tabSettle};
 }
 // 支払者のデポジット/ツケ残高＋履歴をトランザクションで一貫更新
-function applyPayerDepTab(payerMid, grand, depPay, depAdd, tabMode, tabSettle){
+function applyPayerDepTab(payerMid, grand, depPay, depAdd, tabMode, tabSettle, payerVk){
   var ref=db.collection('members').doc(payerMid);
   var uid=(auth.currentUser&&auth.currentUser.uid)||null;
   var d=todayStr6(), t=nowHHMMSS();
@@ -2760,7 +2779,12 @@ function applyPayerDepTab(payerMid, grand, depPay, depAdd, tabMode, tabSettle){
       if(depAdd>0){ runDep+=depAdd; tx.set(db.collection('depositData').doc(),Object.assign({memberId:payerMid,date:d,time:t,amount:depAdd,balanceAfter:runDep,kind:'add',source:'checkout',note:'会計時入金',staffUid:uid,createdAt:FV.serverTimestamp()},_payRec)); }
       if(depPay>0){ runDep-=depPay; tx.set(db.collection('depositData').doc(),{memberId:payerMid,date:d,time:t,amount:-depPay,balanceAfter:runDep,kind:'pay',source:'checkout',note:'会計支払',staffUid:uid,createdAt:FV.serverTimestamp()}); }
       var runTab=tab;
-      if(tabMode){ runTab+=grand; tx.set(db.collection('tabData').doc(),{memberId:payerMid,date:d,time:t,amount:grand,balanceAfter:runTab,kind:'add',source:'checkout',note:'ツケ払い',staffUid:uid,createdAt:FV.serverTimestamp()}); }
+      if(tabMode){
+        // ツケを付けた日は来場日（過去の来場を後から会計した場合も来場日で記録し、営業ツリーの清算状況と突き合わせられるようにする）
+        var _pv=payerVk?cache.visits.find(function(x){return x.id===payerVk;}):null;
+        var _ad=(_pv&&(_pv.visitDate||String(_pv.id).slice(0,6)))||d;
+        runTab+=grand; tx.set(db.collection('tabData').doc(),{memberId:payerMid,date:_ad,time:t,amount:grand,balanceAfter:runTab,kind:'add',source:'checkout',note:'ツケ払い',visitKey:payerVk||null,staffUid:uid,createdAt:FV.serverTimestamp()});
+      }
       if(tabSettle>0){ runTab-=tabSettle; tx.set(db.collection('tabData').doc(),Object.assign({memberId:payerMid,date:d,time:t,amount:-tabSettle,balanceAfter:runTab,kind:'settle',source:'checkout',note:'ツケ清算（'+_payRec.methodLabel+'）',staffUid:uid,createdAt:FV.serverTimestamp()},_payRec)); }
       return {newDep:newDep,newTab:newTab};
     });
@@ -2775,10 +2799,14 @@ function doCheckoutSave(){
 
   // デポジット/ツケ使用時は、先に支払者の残高をトランザクションで確定してから会計保存に進む
   var _dt=_depTabApplied?_depTabParams:_gatherDepTab();
+  // ツケはツケ履歴・残高に計上できる会員（支払者）がいる場合のみ
+  if(gv('co-payment')==='5' && !(_dt.used && _dt.tabMode)){
+    toast('ツケは会員の会計のみ選べます（支払者の会員がいません）','err'); return;
+  }
   if(_dt.used && !_depTabApplied){
     if(!_dt.payerMid){ toast('デポジット/ツケの支払者を選択してください','err'); return; }
     if(btn) btn.disabled=true;
-    applyPayerDepTab(_dt.payerMid,_dt.grand,_dt.depPay,_dt.depAdd,_dt.tabMode,_dt.tabSettle).then(function(res){
+    applyPayerDepTab(_dt.payerMid,_dt.grand,_dt.depPay,_dt.depAdd,_dt.tabMode,_dt.tabSettle,_dt.payerVk).then(function(res){
       var pm=cache.members.find(function(m){return m.id===_dt.payerMid;});
       if(pm){ pm.depositBalance=res.newDep; pm.tabBalance=res.newTab; }
       _depTabApplied=true; _depTabParams=_dt;

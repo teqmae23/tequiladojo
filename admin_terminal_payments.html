@@ -785,7 +785,7 @@ async function cancelAllUnprocessed(){
 // 支払額（この決済）と会計額（紐づく来場の金額）の差額 ＝ ツケ清算額。
 // 差額を過去のツケ（付けた分）に古い順で充当し、清算後の残高を示して記録する。
 // 既にその日の清算が記録済み（支払方法なし・現金など）なら、その記録をこの決済（カード）に付け替える。
-var tmPay=null, tmMember=null, tmHist=[], tmBill=0, tmDiff=0;
+var tmPay=null, tmMember=null, tmHist=[], tmBill=0, tmDiff=0, tmMissing=[];
 var PAYL={'0':'現金','1':'PayPay','2':'カード','3':'PayPal','5':'ツケ','6':'デポジット','9':'その他'};
 function ymd6(d){ return String(d.getFullYear()).slice(2)+pad2(d.getMonth()+1)+pad2(d.getDate()); }
 function md6(d){ return d&&d.length>=6?('20'+d.slice(0,2)+'/'+d.slice(2,4)+'/'+d.slice(4,6)):''; }
@@ -793,7 +793,7 @@ function yen(n){ return '¥'+(Number(n)||0).toLocaleString(); }
 function tmPayDay(){ var d=(tmPay&&tmPay.createdAt&&tmPay.createdAt.toDate)?tmPay.createdAt.toDate():new Date(); return {d6:ymd6(d), t:pad2(d.getHours())+pad2(d.getMinutes())+'00'}; }
 async function openTabSettle(payId){
   var r=allRows.find(function(x){ return x.id===payId; }); if(!r) return;
-  tmPay=r; tmMember=null; tmHist=[]; tmBill=0; tmDiff=0;
+  tmPay=r; tmMember=null; tmHist=[]; tmBill=0; tmDiff=0; tmMissing=[];
   g("tm-pay").innerHTML="カード決済 <b>"+yen(r.amount)+"</b> ／ "+esc(fmtTs(r.createdAt));
   g("tm-mid").value=""; g("tm-mname").textContent=""; g("tm-calc").innerHTML=""; g("tm-step").innerHTML=""; g("tm-alloc").innerHTML=""; g("tm-msg").textContent="";
   g("tab-modal").style.display="flex";
@@ -821,7 +821,31 @@ async function findTabMember(){
   g("tm-mname").textContent=(tmMember.nickname||tmMember.name||"")+"　ツケ残高 "+yen(bal);
   var hs=await db.collection("tabData").where("memberId","==",m.id).get();
   tmHist=hs.docs.map(function(d){return Object.assign({id:d.id},d.data());}).sort(function(a,b){ return (String(a.date||'')+String(a.time||'')).localeCompare(String(b.date||'')+String(b.time||'')); });
+  tmMissing=[];
+  try{
+    var vs=await db.collection("visits").where("memberId","==",m.id).get();
+    tmMissing=findMissingTabVisits(vs.docs.map(function(d){return Object.assign({id:d.id},d.data());}));
+  }catch(e){}
   renderTabAlloc();
+}
+// 支払方法が「ツケ」なのにツケ履歴（付けた分）が無い来場＝計上漏れ。
+// 以前は会計方法を「5: ツケ」にしただけだと来場の支払方法だけ変わり、ツケ履歴・残高に載らなかったため。
+// 突き合わせは営業ツリーと同じ（visitKey一致 → 無ければ来場日と同じ日の付けた分を1件ずつ）。
+function findMissingTabVisits(visits){
+  var exclude={}; ((tmPay&&tmPay.visitKeys)||[]).forEach(function(k){ exclude[k]=true; });
+  var adds=tmHist.filter(function(h){return !isSettleRow(h);}).map(function(h){ return {date:h.date,visitKey:h.visitKey||null,used:false}; });
+  var tv=visits.filter(function(v){ return String(v.payment)==='5' && (Number(v.amount)||0)>0 && !exclude[v.id]; })
+    .sort(function(a,b){ return (String(a.visitDate||a.id.slice(0,6))+String(a.visitTime||'')).localeCompare(String(b.visitDate||b.id.slice(0,6))+String(b.visitTime||'')); });
+  tv.forEach(function(v){ var a=adds.find(function(x){ return !x.used && x.visitKey===v.id; }); if(a){ a.used=true; v._m=true; } });
+  var miss=[];
+  tv.forEach(function(v){
+    if(v._m) return;
+    var vd=v.visitDate||v.id.slice(0,6);
+    var a=adds.find(function(x){ return !x.used && !x.visitKey && x.date===vd; });
+    if(a){ a.used=true; return; }
+    miss.push({visitKey:v.id,date:vd,time:String(v.checkoutPayTime||v.checkoutTime||v.visitTime||'000000'),amount:Number(v.amount)||0});
+  });
+  return miss;
 }
 function isSettleRow(h){ return h.kind==='settle'||Number(h.amount)<0; }
 // 付けた分ごとの未清算額（古い順に清算を充当）。exclude に入れた清算は計算から外す
@@ -836,7 +860,7 @@ function tabOutstanding(exclude){
 // 差額を古い順に充当した結果の表（allocFrom: 充当前の未清算一覧）
 function allocTable(adds, amt){
   var rest=amt, rows=[];
-  adds.forEach(function(a){ if(a.left<=0) return; var u=Math.min(a.left,rest); rest-=u; rows.push("<tr><td class='mono'>"+md6(a.date)+"</td><td style='text-align:right'>"+yen(a.amount)+"</td><td style='text-align:right'>"+yen(a.left)+"</td><td style='text-align:right;font-weight:700'>"+(u?yen(u):"—")+"</td><td style='text-align:right'>"+yen(a.left-u)+"</td></tr>"); });
+  adds.forEach(function(a){ if(a.left<=0) return; var u=Math.min(a.left,rest); rest-=u; rows.push("<tr><td class='mono'>"+md6(a.date)+(a.missing?" <span style='color:#8a5a10;font-size:11px'>（未計上・来場 "+esc(a.visitKey)+"）</span>":"")+"</td><td style='text-align:right'>"+yen(a.amount)+"</td><td style='text-align:right'>"+yen(a.left)+"</td><td style='text-align:right;font-weight:700'>"+(u?yen(u):"—")+"</td><td style='text-align:right'>"+yen(a.left-u)+"</td></tr>"); });
   return {html:"<table style='width:100%;font-size:12px;border-collapse:collapse;margin:4px 0 8px'><tr style='color:var(--ink3)'><th style='text-align:left'>ツケを付けた日</th><th style='text-align:right'>金額</th><th style='text-align:right'>未清算</th><th style='text-align:right'>今回充当</th><th style='text-align:right'>充当後の残り</th></tr>"+rows.join("")+"</table>", over:rest};
 }
 function renderTabAlloc(){
@@ -864,6 +888,21 @@ function renderTabAlloc(){
   var adds=tabOutstanding(null);
   var out=adds.reduce(function(s,a){return s+Math.max(0,a.left);},0);
   var bal=Number(tmMember.tabBalance||0);
+  // 未清算のツケだけでは足りず、計上漏れのツケ来場がある → 計上してから清算する
+  if((out<tmDiff||bal<tmDiff) && tmMissing.length){
+    var mSum=tmMissing.reduce(function(s,x){return s+x.amount;},0);
+    var comb=adds.concat(tmMissing.map(function(x){ return {date:x.date,amount:x.amount,left:x.amount,missing:true,visitKey:x.visitKey}; }))
+      .sort(function(a,b){ return String(a.date).localeCompare(String(b.date)); });
+    var t3=allocTable(comb, tmDiff);
+    var mList=tmMissing.map(function(x){ return md6(x.date)+" 来場 "+esc(x.visitKey)+" "+yen(x.amount); }).join("、");
+    if(t3.over>0||tmDiff>bal+mSum){ step.innerHTML="<span style='color:var(--red)'>差額 "+yen(tmDiff)+" が、未清算のツケと計上漏れのツケ（"+mList+"）の合計を超えています。紐づけた来場（会計額）を確認してください。</span>"; box.innerHTML=t3.html; return; }
+    step.innerHTML="👉 支払方法が「ツケ」なのにツケ履歴に記録されていない来場があります（"+mList+"）。<br>このツケを計上したうえで、差額 "+yen(tmDiff)+" をこの決済（カード）での清算として記録します。";
+    box.innerHTML="<div style='font-size:12px;font-weight:700;color:var(--ink2)'>充当先（古いツケから）</div>"+t3.html
+      +"<div style='font-size:13px;margin-bottom:8px'>ツケ残高: <b>"+yen(bal)+" → 計上後 "+yen(bal+mSum)+" → 清算後 "+yen(bal+mSum-tmDiff)+"</b></div>"
+      +"<button class='btn bp sm' id='tm-do-fix'>未計上のツケを計上して清算を記録</button>";
+    g("tm-do-fix").addEventListener("click",function(){ saveNewSettle(tmMissing.slice()); });
+    return;
+  }
   if(out<=0||bal<=0){ step.innerHTML="<span style='color:var(--red)'>差額 "+yen(tmDiff)+" を充当できる未清算のツケがありません（ツケ残高 "+yen(bal)+"）。会員や紐づけた来場を確認してください。</span>"; box.innerHTML=""; return; }
   var t2=allocTable(adds, tmDiff);
   if(t2.over>0||tmDiff>bal){ step.innerHTML="<span style='color:var(--red)'>差額 "+yen(tmDiff)+" が未清算のツケ（"+yen(Math.min(out,bal))+"）を超えています。紐づけた来場（会計額）を確認してください。</span>"; box.innerHTML=t2.html; return; }
@@ -889,17 +928,23 @@ async function linkSettle(hid){
     tmPay.breakdown=bd; toast("この決済（カード）でのツケ清算として記録しました","inf"); findTabMember(); load();
   }catch(e){ g("tm-msg").textContent="記録できませんでした: "+e.message; }
 }
-async function saveNewSettle(){
+async function saveNewSettle(missing){
   var amt=tmDiff, pdt=tmPayDay();
-  if(!window.confirm("ツケ清算 "+yen(amt)+"（カード・"+md6(pdt.d6)+"）を記録します。\n決済の内訳: 会計 "+yen(tmBill)+" ＋ ツケ清算 "+yen(amt))) return;
+  missing=Array.isArray(missing)?missing:[];
+  var mMsg=missing.length?("先に未計上のツケを計上します: "+missing.map(function(x){return md6(x.date)+" "+yen(x.amount);}).join("、")+"\n"):"";
+  if(!window.confirm(mMsg+"ツケ清算 "+yen(amt)+"（カード・"+md6(pdt.d6)+"）を記録します。\n決済の内訳: 会計 "+yen(tmBill)+" ＋ ツケ清算 "+yen(amt))) return;
   var FV=firebase.firestore.FieldValue, uid=(firebase.auth().currentUser||{}).uid||null;
   var mref=db.collection("members").doc(tmMember.id), bd=bdFor(amt), jl=[];
   try{
     await db.runTransaction(function(tx){
       return tx.get(mref).then(function(ms){
-        var bal=Number((ms.data()||{}).tabBalance||0);
-        if(amt>bal) throw new Error("清算額がツケ残高（"+yen(bal)+"）を超えます");
-        var run=bal-amt;
+        var bal=Number((ms.data()||{}).tabBalance||0), run=bal;
+        missing.forEach(function(x){
+          run+=x.amount;
+          tx.set(db.collection("tabData").doc(),{memberId:tmMember.id,date:x.date,time:x.time,amount:x.amount,balanceAfter:run,kind:"add",source:"manualFix",note:"ツケ払い（計上漏れの補正）",visitKey:x.visitKey,staffUid:uid,createdAt:FV.serverTimestamp()});
+        });
+        if(amt>run) throw new Error("清算額がツケ残高（"+yen(run)+"）を超えます");
+        run-=amt;
         tx.set(db.collection("tabData").doc(),{memberId:tmMember.id,date:pdt.d6,time:pdt.t,amount:-amt,balanceAfter:run,kind:"settle",source:"manualFix",note:"ツケ清算（カード）",method:"2",methodLabel:"カード",terminalPaymentDocId:tmPay.id,paymentIntentId:tmPay.paymentIntentId||null,staffUid:uid,createdAt:FV.serverTimestamp()});
         tx.update(mref,{tabBalance:run});
         jl.push(["members",tmMember.id,{tabBalance:bal},{tabBalance:run}]);
