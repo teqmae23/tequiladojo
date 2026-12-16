@@ -966,8 +966,13 @@ function renderDomesticWx(){
       +'&current=temperature_2m,relative_humidity_2m,weather_code'
       +'&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max'
       +'&timezone=Asia%2FTokyo';
-    if(start) url+='&start_date='+_ymd(start)+'&end_date='+_ymd(end||start);
+    url+='&forecast_days=16'; // start/end_date指定は日付境界(JST深夜〜朝)で範囲外エラーになり全滅するため、16日分取得して手元で絞る
     fetch(url).then(function(r){return r.json();}).then(function(d){
+      if(d&&d.daily&&d.daily.time&&start){
+        var s0=_ymd(start), e0=_ymd(evE), keep=[];
+        d.daily.time.forEach(function(t,k){ if(t>=s0&&t<=e0) keep.push(k); });
+        ['time','weather_code','temperature_2m_max','temperature_2m_min','precipitation_probability_max'].forEach(function(kk){ var a=d.daily[kk]; if(a) d.daily[kk]=keep.map(function(k){return a[k];}); });
+      }
       var cur=g('wx-cur-'+i);
       if(cur){
         if(d.current){ var w=_wmo(d.current.weather_code); cur.innerHTML='<span class="wx-ic">'+w.i+'</span><span class="wx-tp">'+Math.round(d.current.temperature_2m)+'°</span><span class="wx-sub">'+esc(w.t)+' ・ 💧'+(d.current.relative_humidity_2m!=null?d.current.relative_humidity_2m+'%':'—')+'</span>'; }
@@ -984,7 +989,7 @@ function renderDomesticWx(){
           var md=(dt.getMonth()+1)+'/'+dt.getDate();
           return '<div class="wx-day"><div class="wx-d-dt">'+md+'</div><div class="wx-d-ic">'+w.i+'</div><div class="wx-d-tp"><span class="hi">'+(hi!=null?Math.round(hi)+'°':'—')+'</span>/<span class="lo">'+(lo!=null?Math.round(lo)+'°':'—')+'</span></div><div class="wx-d-pop">'+(pop!=null?'💧'+pop+'%':'')+'</div></div>';
         }).join('');
-      } else days.innerHTML='<div class="wx-note">期間予報を取得できませんでした。</div>';
+      } else days.innerHTML='<div class="wx-note">'+(d&&d.error?'期間予報を取得できませんでした。':'イベント期間はまだ予報範囲外です（近づくと表示）。')+'</div>';
     }).catch(function(){ var cur=g('wx-cur-'+i); if(cur) cur.textContent='天気を取得できませんでした'; });
   });
 }
@@ -2841,7 +2846,7 @@ function _fillDayWx(span, wx){
 }
 function _loadSchedDayWeather(sections, dayItemsMap){
   var today=new Date(); today.setHours(0,0,0,0);
-  var maxD=new Date(today.getTime()+15*86400000);
+  var maxD=new Date(today.getTime()+14*86400000); // UTC日付ずれ対策で1日余裕
   (sections||[]).forEach(function(gp, idx){
     var span=g('sc-day-wx-'+idx); if(!span) return;
     var ll=_dayRefLL(dayItemsMap[gp.day]); if(!ll) return;
