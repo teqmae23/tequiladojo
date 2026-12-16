@@ -3260,13 +3260,12 @@ function renderSchedule(items){
       sections.push(sec);
     });
   } else {
-    // 班分け中も、各班（列）ごとに時間帯の内包関係でネスト。別班併存ブロックは列ごと、単独班ブロックは1列で。
-    SchedGroups.segment(legs.map(function(L){ return {it:L.it, day:L.day, markOnly:(L.leg==='arr'), L:L}; })).forEach(function(b){
-      if(!sec||sec.day!==b.day){ sec={day:b.day, html:'', n:0}; sections.push(sec); }
-      sec.n+=b.items.length;
-      if(!b.multi){ sec.html+=_renderUnits(b.items.map(function(x){ return _legUnit(x.L); })); return; }
+    // 班分け中も、各班（列）ごとに時間帯の内包関係でネスト。日ごとに「単独班の項目」と「別班併存ブロック（1つの塊）」を
+    // 並べて内包判定するので、容器（例: 23:00-26:00 タコパ）の時間帯に始まる別班併存ブロックは容器の中に入れ子で表示される。
+    function _legSmin(L){ var it=L.it, m; if(L.leg==='arr'){ m=_hmMin(it.actualEnd); if(m==null) m=_hmMin(it.isMove?it.toTime:it.endTime); } else m=_uStartMin(it); return m==null?0:m; }
+    function _multiHtml(items, active){
       var colU={1:[],2:[],3:[]};
-      b.items.forEach(function(x){
+      items.forEach(function(x){
         var L=x.L, it=L.it;
         SchedGroups.cols(it).forEach(function(c){
           if(c.mirror){ if(L.leg!=='arr') colU[c.g].push({ms:L.ms, it:it, canContain:false, html:SchedGroups.mirrorHtml(it, esc, ''), smin:_uStartMin(it), tzBreak:_tzBreakOf(L)}); }
@@ -3275,7 +3274,39 @@ function renderSchedule(items){
       });
       var colsH={1:'',2:'',3:''};
       [1,2,3].forEach(function(g){ colsH[g]=_renderUnits(colU[g]); });
-      sec.html+=SchedGroups.wrapHtml(colsH, b.active);
+      return SchedGroups.wrapHtml(colsH, active);
+    }
+    var _gDays=[], _gByDay={};
+    SchedGroups.segment(legs.map(function(L){ return {it:L.it, day:L.day, markOnly:(L.leg==='arr'), L:L}; })).forEach(function(b){
+      if(!_gByDay[b.day]){ _gByDay[b.day]=[]; _gDays.push(b.day); }
+      _gByDay[b.day].push(b);
+    });
+    _gDays.forEach(function(day){
+      var bl=_gByDay[day], units=[], n=0, ends=[];
+      bl.forEach(function(b){
+        n+=b.items.length;
+        if(b.multi) return;
+        b._u=b.items.map(function(x){ return _legUnit(x.L); });
+        b._u.forEach(function(u){ if(u.canContain && !u.tzBreak){ var em=_uEndMin(u.it); if(em!=null && em>u.smin) ends.push(em); } });
+      });
+      bl.forEach(function(b){
+        if(!b.multi){ units=units.concat(b._u); return; }
+        // 別班併存ブロックを容器の終了時刻で区切る（容器内の部分だけ入れ子に、以降は容器の外へ）
+        var parts=[], cur=[], cs=0;
+        b.items.forEach(function(x){
+          var s=_legSmin(x.L);
+          if(cur.length && ends.some(function(e){ return cs<e && e<=s; })){ parts.push(cur); cur=[]; }
+          if(!cur.length) cs=s;
+          cur.push(x);
+        });
+        if(cur.length) parts.push(cur);
+        parts.forEach(function(p){
+          var L0=p[0].L;
+          units.push({ms:L0.ms, it:L0.it, canContain:false, html:_multiHtml(p, b.active), smin:_legSmin(L0), tzBreak:_tzBreakOf(L0)});
+        });
+      });
+      sec={day:day, html:_renderUnits(units), n:n};
+      sections.push(sec);
     });
   }
   h+=sections.map(function(gp,idx){
