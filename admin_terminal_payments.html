@@ -376,8 +376,8 @@ async function enrichBrands(rows){
 
 // 紐づく来場の会計額 = 来場の金額の合計。支払額（決済額）がこれを上回るときだけ「ツケ清算」の対象
 var visitAmt={}, visitMid={};
-async function loadVisitBills(){
-  var keys={}; allRows.forEach(function(r){ (r.visitKeys||[]).forEach(function(k){ if(visitAmt[k]===undefined) keys[k]=true; }); });
+async function loadVisitBills(rowsArg){
+  var keys={}; (rowsArg||allRows).forEach(function(r){ (r.visitKeys||[]).forEach(function(k){ if(visitAmt[k]===undefined) keys[k]=true; }); });
   var ks=Object.keys(keys);
   for(var i=0;i<ks.length;i+=30){
     try{
@@ -394,6 +394,17 @@ function memberCell(r){
   var m=members.find(function(x){ return x.id===mid||x.memberId===mid||x.realId===mid||x.displayId===mid; });
   var uid=m?(m.memberId||m.displayId||m.id):mid, nick=m?(m.nickname||m.name||""):"";
   return "<div class='stack'><span class='mono'>"+esc(uid)+"</span>"+(nick?"<b>"+esc(nick)+"</b>":"<span class='dim'>—</span>")+"</div>";
+}
+function findMember(mid){
+  if(!mid) return null;
+  return members.find(function(x){ return x.id===mid||x.memberId===mid||x.realId===mid||x.displayId===mid; })||null;
+}
+// 全件一覧の会員欄: 「UID ニックネーム」を1行で
+function whoLine(mid, fallback){
+  var m=findMember(mid);
+  var uid=m?(m.memberId||m.displayId||m.id):(mid||""), nick=m?(m.nickname||m.name||""):(fallback||"");
+  if(!uid&&!nick) return "<span class='dim'>—</span>";
+  return (uid?"<span class='mono'>"+esc(uid)+"</span> ":"")+(nick?"<b>"+esc(nick)+"</b>":"");
 }
 function billOf(r){ var vk=r.visitKeys||[]; if(!vk.length) return null; var s=0; for(var i=0;i<vk.length;i++){ if(visitAmt[vk[i]]===undefined) return null; s+=visitAmt[vk[i]]; } return s; }
 var focusVisit=(new URLSearchParams(location.search)).get("visit")||"";
@@ -413,10 +424,13 @@ async function fetchUnified(since, until){
     fbFunctions.httpsCallable("subscriptionPayments")(Object.assign({limit:100},payload)).catch(function(e){ return {data:{rows:[],error:e.message}}; })
   ]);
   var out=[];
-  res[0].docs.forEach(function(d){ var r=d.data(); if(r.hidden) return; var ms=r.createdAt&&r.createdAt.toDate?r.createdAt.toDate().getTime():0;
-    out.push({kind:'store',ms:ms,amount:Number(r.amount)||0,ok:r.status==="succeeded",status:r.status,who:'',title:(r.source==='app'?'端末手入力':'会計画面')+(r.visitKeys&&r.visitKeys.length?'（来場 '+r.visitKeys.join(', ')+'）':''),ref:r}); });
-  (res[1].data.rows||[]).forEach(function(r){ out.push({kind:'online',ms:(r.created||0)*1000,amount:Number(r.amount)||0,ok:!r.refunded,status:r.refunded?'refunded':'paid',who:r.memberId?memberName(r.memberId):(r.customerName||''),title:(ONLINE_TYPE[r.type]||ONLINE_TYPE.other)+' '+(r.title||''),ref:r}); });
-  (res[2].data.rows||[]).forEach(function(r){ out.push({kind:'sub',ms:(r.created||0)*1000,amount:Number(r.amount)||0,ok:true,status:'paid',who:memberByCustomer(r.customerId)||r.customerName||r.customerEmail||'',title:'サブスク '+planName(r.priceId),ref:r}); });
+  var storeRefs=res[0].docs.map(function(d){ return d.data(); }).filter(function(r){ return !r.hidden; });
+  await loadVisitBills(storeRefs); // 店頭: 紐づく来場の会員を引く
+  storeRefs.forEach(function(r){ var ms=r.createdAt&&r.createdAt.toDate?r.createdAt.toDate().getTime():0;
+    var vk=r.visitKeys||[], vmid=null; for(var i=0;i<vk.length&&!vmid;i++) vmid=visitMid[vk[i]]||null;
+    out.push({kind:'store',ms:ms,amount:Number(r.amount)||0,ok:r.status==="succeeded",status:r.status,mid:vmid,who:'',title:(r.source==='app'?'端末手入力':'会計画面')+(r.visitKeys&&r.visitKeys.length?'（来場 '+r.visitKeys.join(', ')+'）':''),ref:r}); });
+  (res[1].data.rows||[]).forEach(function(r){ out.push({kind:'online',ms:(r.created||0)*1000,amount:Number(r.amount)||0,ok:!r.refunded,status:r.refunded?'refunded':'paid',mid:r.memberId||null,who:r.customerName||'',title:(ONLINE_TYPE[r.type]||ONLINE_TYPE.other)+' '+(r.title||''),ref:r}); });
+  (res[2].data.rows||[]).forEach(function(r){ out.push({kind:'sub',ms:(r.created||0)*1000,amount:Number(r.amount)||0,ok:true,status:'paid',mid:(function(){ var m=r.customerId&&members.find(function(x){ return x.stripeCustomerId===r.customerId; }); return m?m.id:null; })(),who:r.customerName||r.customerEmail||'',title:'サブスク '+planName(r.priceId),ref:r}); });
   if(until) out=out.filter(function(x){ return x.ms<until.getTime(); });
   out.sort(function(a,b){return b.ms-a.ms;});
   return out;
@@ -432,7 +446,7 @@ async function loadUnified(){
     render();
   }catch(e){ g("rows").innerHTML="<tr><td colspan='6' class='ec'>取得失敗: "+esc(e.message)+"</td></tr>"; }
 }
-var THEAD_ALL="<th>日時</th><th>種別</th><th>会員</th><th>内容</th><th style='text-align:right'>金額</th><th>状態</th>";
+var THEAD_ALL="<th>日時</th><th>種別</th><th>UID／ニックネーム</th><th>内容</th><th style='text-align:right'>金額</th><th>状態</th>";
 function renderUnified(){
   var rows=allRows, tot=0, by={};
   rows.forEach(function(r){ if(!r.ok) return; tot+=r.amount; by[r.kind]=(by[r.kind]||0)+r.amount; });
@@ -445,7 +459,7 @@ function renderUnified(){
   if(!rows.length){ g("rows").innerHTML="<tr><td colspan='6' class='ec'>該当する決済がありません</td></tr>"; return; }
   var STL={succeeded:"<span class='badge b-ok'>成功</span>",paid:"<span class='badge b-ok'>支払済</span>",refunded:"<span class='badge' style='background:#f3d9d4;color:#8c2818'>返金</span>",failed:"<span class='badge b-ng'>失敗</span>",canceled:"<span class='badge'>中止</span>"};
   g("rows").innerHTML=rows.map(function(r){
-    return "<tr"+(r.ok?"":" style='opacity:.6'")+"><td class='mono'>"+esc(fmtUnix(Math.floor(r.ms/1000)))+"</td><td>"+KIND_L[r.kind]+"</td><td><b>"+esc(r.who||'')+"</b></td><td>"+esc(r.title||'')+"</td><td class='amt'>¥"+r.amount.toLocaleString()+"</td><td>"+(STL[r.status]||esc(r.status||''))+"</td></tr>";
+    return "<tr"+(r.ok?"":" style='opacity:.6'")+"><td class='mono' style='white-space:nowrap'>"+esc(fmtUnix(Math.floor(r.ms/1000)))+"</td><td style='white-space:nowrap'>"+KIND_L[r.kind]+"</td><td style='white-space:nowrap'>"+whoLine(r.mid,r.who)+"</td><td>"+esc(r.title||'')+"</td><td class='amt'>¥"+r.amount.toLocaleString()+"</td><td>"+(STL[r.status]||esc(r.status||''))+"</td></tr>";
   }).join("");
 }
 // カレンダー
