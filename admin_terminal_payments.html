@@ -46,6 +46,8 @@ button{cursor:pointer;font-family:var(--sans)}
 .b-ok{background:#d7ecdd;color:#1a6640}.b-ng{background:var(--red-l);color:var(--red)}
 .b-cancel{background:#ece7de;color:#6b5a44}.b-wait{background:#f6ecd0;color:#8a6a1a}
 .b-src-pos{background:#dde8f3;color:#0c447c}.b-src-app{background:#efe3d4;color:#8a5a1a}
+.src-short{cursor:pointer;padding:2px 7px}
+.stack{display:flex;flex-direction:column;gap:3px}
 .tw{overflow-x:auto}
 table{width:100%;border-collapse:collapse;font-size:12px}
 th{padding:8px 10px;text-align:left;font-size:10px;color:var(--ink3);letter-spacing:.06em;text-transform:uppercase;white-space:nowrap;border-bottom:1px solid var(--border2)}
@@ -172,7 +174,7 @@ tr.r-ng{background:#fdf6f4}
       <div class="tw"><table id="tbl">
         <thead><tr id="thead-row">
           <th></th><th>日時</th><th>状態</th><th>経路</th><th style="text-align:right">金額</th>
-          <th>ブランド</th><th>PaymentIntent</th><th>対象来場</th><th>エラー/備考</th>
+          <th>ブランド／PaymentIntent</th><th>ユーザーID／ニックネーム</th><th>対象来場</th><th>エラー/備考</th>
         </tr></thead>
         <tbody id="rows"><tr><td colspan="9" class="ec">読込中…</td></tr></tbody>
       </table></div>
@@ -245,7 +247,8 @@ var allRows=[], members=[], plans=[];
 // ── 認証 ─────────────────────────────────────────────
 AuthRole.requireOwner(auth,function(user){
   g("login-screen").style.display="none";g("app").style.display="block";g("temail").textContent=user.email;
-  loadMembers();
+  // 会員一覧の読込が一覧より後になった場合も、ユーザーID／ニックネームを表示し直す
+  loadMembers().then(function(){ if(allRows.length) render(); });
   loadPlans();
   // 営業データから来場を指定して開いた場合（?visit=来店ID）は、全期間でその決済を強調表示
   if(focusVisit){ var fr=g("f-range"); if(fr) fr.value="all"; }
@@ -284,9 +287,10 @@ function statusBadge(s){
   return "<span class='badge b-wait'>未処理</span>"; // pending
 }
 // 経路: app=アプリ手入力 / checkout=会計画面 / 旧データ(未設定)=会計画面扱い
+// 一覧では頭1文字だけ表示し、マウスオーバー（title）・タップで全文を表示する
 function sourceBadge(src){
-  if(src==="app") return "<span class='badge b-src-app'>手入力</span>";
-  return "<span class='badge b-src-pos'>会計画面</span>";
+  var full=(src==="app")?"手入力":"会計画面", cls=(src==="app")?"b-src-app":"b-src-pos";
+  return "<span class='badge "+cls+" src-short' title='"+full+"' data-srcfull='"+full+"'>"+full.charAt(0)+"</span>";
 }
 // 会計方法コード → ラベル（checkin.html と対応）
 var PAY_LABEL={"0":"現金","1":"PayPay","2":"カード","3":"PayPal","5":"ツケ","6":"デポジット","9":"その他"};
@@ -366,16 +370,25 @@ async function enrichBrands(rows){
 }
 
 // 紐づく来場の会計額 = 来場の金額の合計。支払額（決済額）がこれを上回るときだけ「ツケ清算」の対象
-var visitAmt={};
+var visitAmt={}, visitMid={};
 async function loadVisitBills(){
   var keys={}; allRows.forEach(function(r){ (r.visitKeys||[]).forEach(function(k){ if(visitAmt[k]===undefined) keys[k]=true; }); });
   var ks=Object.keys(keys);
   for(var i=0;i<ks.length;i+=30){
     try{
       var sn=await db.collection("visits").where(firebase.firestore.FieldPath.documentId(),"in",ks.slice(i,i+30)).get();
-      sn.forEach(function(d){ visitAmt[d.id]=Number(d.data().amount)||0; });
+      sn.forEach(function(d){ visitAmt[d.id]=Number(d.data().amount)||0; visitMid[d.id]=d.data().memberId||null; });
     }catch(e){}
   }
+}
+// 決済に紐づく来場（最初の1件）の会員 → ユーザーID／ニックネーム（縦並び）
+function memberCell(r){
+  var vk=r.visitKeys||[], mid=null;
+  for(var i=0;i<vk.length&&!mid;i++) mid=visitMid[vk[i]]||null;
+  if(!mid) return "<span class='dim'>—</span>";
+  var m=members.find(function(x){ return x.id===mid||x.memberId===mid||x.realId===mid||x.displayId===mid; });
+  var uid=m?(m.memberId||m.displayId||m.id):mid, nick=m?(m.nickname||m.name||""):"";
+  return "<div class='stack'><span class='mono'>"+esc(uid)+"</span>"+(nick?"<b>"+esc(nick)+"</b>":"<span class='dim'>—</span>")+"</div>";
 }
 function billOf(r){ var vk=r.visitKeys||[]; if(!vk.length) return null; var s=0; for(var i=0;i<vk.length;i++){ if(visitAmt[vk[i]]===undefined) return null; s+=visitAmt[vk[i]]; } return s; }
 var focusVisit=(new URLSearchParams(location.search)).get("visit")||"";
@@ -559,7 +572,7 @@ async function loadSub(){
   }
 }
 
-var THEAD_STORE="<th style='width:28px'><input type='checkbox' id='sel-all' title='非表示にできる行（失敗・中止）をすべて選択'></th><th>日時</th><th>状態</th><th>経路</th><th style='text-align:right'>金額</th><th>ブランド</th><th>PaymentIntent</th><th>対象来場</th><th>エラー/備考</th>";
+var THEAD_STORE="<th style='width:28px'><input type='checkbox' id='sel-all' title='非表示にできる行（失敗・中止）をすべて選択'></th><th>日時</th><th>状態</th><th>経路</th><th style='text-align:right'>金額</th><th>ブランド／PaymentIntent</th><th>ユーザーID／ニックネーム</th><th>対象来場</th><th>エラー/備考</th>";
 var THEAD_ONLINE="<th>日時</th><th>種類</th><th>会員</th><th>内容</th><th style='text-align:right'>金額</th><th>状態</th><th>カード／領収書</th>";
 var THEAD_SUB="<th>日時</th><th>会員</th><th>プラン</th><th style='text-align:right'>金額</th><th>状態</th><th>請求書</th>";
 function render(){
@@ -652,8 +665,8 @@ function renderStore(){
       "<td>"+statusBadge(r.status)+"</td>"+
       "<td>"+sourceBadge(r.source)+"</td>"+
       "<td class='amt'>¥"+(Number(r.amount)||0).toLocaleString()+"</td>"+
-      "<td data-brand='"+esc(r.id)+"'>"+brandCell(r)+"</td>"+
-      "<td>"+pi+"</td>"+
+      "<td><div class='stack'><div data-brand='"+esc(r.id)+"'>"+brandCell(r)+"</div><div>"+pi+"</div></div></td>"+
+      "<td>"+memberCell(r)+"</td>"+
       "<td>"+vks+"</td>"+
       "<td>"+note+"</td>"+
     "</tr>";
@@ -665,6 +678,8 @@ function renderStore(){
 }
 
 g("rows").addEventListener("click",function(e){
+  var sf=e.target.closest("[data-srcfull]");
+  if(sf){ var f=sf.getAttribute("data-srcfull"); sf.textContent=(sf.textContent===f)?f.charAt(0):f; return; }
   var cp=e.target.closest(".copy");
   if(cp){
     var t=cp.getAttribute("data-copy")||"";
