@@ -48,6 +48,11 @@ button{cursor:pointer;font-family:var(--sans)}
 .b-src-pos{background:#dde8f3;color:#0c447c}.b-src-app{background:#efe3d4;color:#8a5a1a}
 .src-short{cursor:pointer;padding:2px 7px}
 .stack{display:flex;flex-direction:column;gap:3px}
+/* 店頭決済一覧の列幅: 無駄な隙間を詰め、ブランド/PI と備考を広めに */
+#tbl.store th,#tbl.store td{padding:8px 6px}
+#tbl.store .c-pi{min-width:270px}
+#tbl.store .c-note{min-width:220px}
+#tbl.store .nw{white-space:nowrap}
 .tw{overflow-x:auto}
 table{width:100%;border-collapse:collapse;font-size:12px}
 th{padding:8px 10px;text-align:left;font-size:10px;color:var(--ink3);letter-spacing:.06em;text-transform:uppercase;white-space:nowrap;border-bottom:1px solid var(--border2)}
@@ -174,7 +179,7 @@ tr.r-ng{background:#fdf6f4}
       <div class="tw"><table id="tbl">
         <thead><tr id="thead-row">
           <th></th><th>日時</th><th>状態</th><th>経路</th><th style="text-align:right">金額</th>
-          <th>ブランド／PaymentIntent</th><th>ユーザーID／ニックネーム</th><th>対象来場</th><th>エラー/備考</th>
+          <th class='c-pi'>ブランド／PaymentIntent</th><th>UID／ニックネーム</th><th>対象来場</th><th class='c-note'>エラー/備考</th>
         </tr></thead>
         <tbody id="rows"><tr><td colspan="9" class="ec">読込中…</td></tr></tbody>
       </table></div>
@@ -479,7 +484,7 @@ async function loadCal(){
     }); });
   }catch(e){ g("cal-grid").innerHTML="<div class='ec'>取得失敗: "+esc(e.message)+"</div>"; }
 }
-function load(){ var k=gv("f-kind"); if(k!=="all") dayFilter=null; if(k==="all") loadUnified(); else if(k==="sub") loadSub(); else if(k==="online") loadOnline(); else loadStore(); }
+function load(){ var k=gv("f-kind"); g("tbl").classList.toggle("store", ["sub","online","all"].indexOf(k)<0); if(k!=="all") dayFilter=null; if(k==="all") loadUnified(); else if(k==="sub") loadSub(); else if(k==="online") loadOnline(); else loadStore(); }
 // オンライン決済（サイトからの単発カード決済: オンライン奢り・セミナー等）は Stripe から都度取得
 async function loadOnline(){
   g("thead-row").innerHTML=THEAD_ONLINE;
@@ -572,7 +577,7 @@ async function loadSub(){
   }
 }
 
-var THEAD_STORE="<th style='width:28px'><input type='checkbox' id='sel-all' title='非表示にできる行（失敗・中止）をすべて選択'></th><th>日時</th><th>状態</th><th>経路</th><th style='text-align:right'>金額</th><th>ブランド／PaymentIntent</th><th>ユーザーID／ニックネーム</th><th>対象来場</th><th>エラー/備考</th>";
+var THEAD_STORE="<th style='width:28px'><input type='checkbox' id='sel-all' title='非表示にできる行（失敗・中止）をすべて選択'></th><th>日時</th><th>状態</th><th>経路</th><th style='text-align:right'>金額</th><th class='c-pi'>ブランド／PaymentIntent</th><th>UID／ニックネーム</th><th>対象来場</th><th class='c-note'>エラー/備考</th>";
 var THEAD_ONLINE="<th>日時</th><th>種類</th><th>会員</th><th>内容</th><th style='text-align:right'>金額</th><th>状態</th><th>カード／領収書</th>";
 var THEAD_SUB="<th>日時</th><th>会員</th><th>プラン</th><th style='text-align:right'>金額</th><th>状態</th><th>請求書</th>";
 function render(){
@@ -580,6 +585,7 @@ function render(){
   else if(gv("f-kind")==="online"){ g("thead-row").innerHTML=THEAD_ONLINE; renderOnline(); }
   else if(gv("f-kind")==="all"){ g("thead-row").innerHTML=THEAD_ALL; renderUnified(); }
   else { g("thead-row").innerHTML=THEAD_STORE; renderStore(); }
+  g("tbl").classList.toggle("store", ["sub","online","all"].indexOf(gv("f-kind"))<0);
 }
 
 function renderSub(){
@@ -641,7 +647,7 @@ function renderStore(){
     var canLink=(r.status==="succeeded") || (canHide(r) && !r.hidden && (r.unhiddenAt||hasVk));
     var linkBtn="<button class='btn bs sm' data-link='"+esc(r.id)+"'>"+(hasVk?"✏️編集":"🔗紐づけ")+"</button>";
     var _bill=billOf(r), _hasDiff=(_bill!=null && (Number(r.amount)||0)>_bill);
-    if(r.status==="succeeded" && (_hasDiff || (r.breakdown&&r.breakdown.tabSettle))) linkBtn+=" <button class='btn bs sm' data-tabsettle='"+esc(r.id)+"' title='この決済にツケの清算分が含まれていた場合に記録'>🧾ツケ清算</button>";
+    if(r.status==="succeeded" && (_hasDiff || (r.breakdown&&r.breakdown.tabSettle))) linkBtn+=" <button class='btn bs sm' data-tabsettle='"+esc(r.id)+"' title='この決済に含まれるツケ清算額の確認・記録'>🧾ツケ</button>";
     var vks=hasVk?("<span class='mono'>"+r.visitKeys.map(esc).join(", ")+"</span> "+linkBtn)
            :(canLink?linkBtn:"<span class='dim'>—</span>");
     if(r.hidden) vks="<span class='dim'>—</span>";
@@ -664,11 +670,11 @@ function renderStore(){
       "<td>"+statusBadge(r.status)+"</td>"+
       "<td>"+sourceBadge(r.source)+"</td>"+
       "<td class='amt'>¥"+(Number(r.amount)||0).toLocaleString()
-        +(r.breakdown&&r.breakdown.tabSettle?"<div class='dim' style='font-size:11px'>（ツケ¥"+Number(r.breakdown.tabSettle).toLocaleString()+"含）</div>":"")+"</td>"+
-      "<td><div class='stack'><div data-brand='"+esc(r.id)+"'>"+brandCell(r)+"</div><div>"+pi+"</div></div></td>"+
-      "<td>"+memberCell(r)+"</td>"+
-      "<td>"+vks+"</td>"+
-      "<td>"+note+"</td>"+
+"</td>"+
+      "<td class='c-pi'><div class='stack'><div data-brand='"+esc(r.id)+"'>"+brandCell(r)+"</div><div class='nw'>"+pi+"</div></div></td>"+
+      "<td class='nw'>"+memberCell(r)+"</td>"+
+      "<td class='nw'>"+vks+"</td>"+
+      "<td class='c-note'>"+note+"</td>"+
     "</tr>";
   }).join("");
 
@@ -809,7 +815,8 @@ function tmPayDay(){ var d=(tmPay&&tmPay.createdAt&&tmPay.createdAt.toDate)?tmPa
 async function openTabSettle(payId){
   var r=allRows.find(function(x){ return x.id===payId; }); if(!r) return;
   tmPay=r; tmMember=null; tmHist=[]; tmBill=0; tmDiff=0; tmMissing=[];
-  g("tm-pay").innerHTML="カード決済 <b>"+yen(r.amount)+"</b> ／ "+esc(fmtTs(r.createdAt));
+  g("tm-pay").innerHTML="カード決済 <b>"+yen(r.amount)+"</b> ／ "+esc(fmtTs(r.createdAt))
+    +(r.breakdown&&r.breakdown.tabSettle?" ／ <b style='color:#8a5a10'>うちツケ清算 "+yen(r.breakdown.tabSettle)+"（記録済み）</b>":"");
   g("tm-mid").value=""; g("tm-mname").textContent=""; g("tm-calc").innerHTML=""; g("tm-step").innerHTML=""; g("tm-alloc").innerHTML=""; g("tm-msg").textContent="";
   g("tab-modal").style.display="flex";
   // 会計額 = この決済に紐づく来場の金額の合計
