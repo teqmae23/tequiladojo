@@ -50,7 +50,12 @@ button{cursor:pointer;font-family:var(--sans)}
 .stack{display:flex;flex-direction:column;gap:3px}
 /* 店頭決済一覧の列幅: 無駄な隙間を詰め、ブランド/PI と備考を広めに */
 #tbl.store th,#tbl.store td{padding:8px 6px}
-#tbl.store .c-pi{min-width:270px}
+#tbl.store .c-pi{min-width:230px}
+#tbl.store th:nth-child(5),#tbl.store td.amt{padding-left:16px;padding-right:16px}
+/* 営業データから ?visit= で開いたときの強調（数秒で消える） */
+tr.focus-row{outline:2px solid #e0a800}
+tr.focus-row td{background:#fff3c4}
+tr.focus-fade td{transition:background 1.2s}
 #tbl.store .c-note{min-width:220px}
 #tbl.store .nw{white-space:nowrap}
 .tw{overflow-x:auto}
@@ -679,7 +684,7 @@ function renderStore(){
     if(r.hidden) note="<span class='badge' style='background:#ececec;color:#777'>非表示</span> "+note;
     var selCell="<td>"+(canHide(r)&&!r.hidden?"<input type='checkbox' class='row-sel' data-sel='"+esc(r.id)+"'>":"")+"</td>";
     var _focus=focusVisit&&(r.visitKeys||[]).indexOf(focusVisit)>=0;
-    return "<tr class='"+(r.status==="failed"?"r-ng":"")+(_focus?" focus-row":"")+"'"+(r.hidden?" style='opacity:.6'":(_focus?" style='background:#fff3c4;outline:2px solid #e0a800'":""))+">"+selCell+
+    return "<tr class='"+(r.status==="failed"?"r-ng":"")+(_focus?" focus-row":"")+"'"+(r.hidden?" style='opacity:.6'":"")+">"+selCell+
       "<td class='mono'>"+esc(fmtTs(r.createdAt))+"</td>"+
       "<td>"+statusBadge(r.status)+"</td>"+
       "<td>"+sourceBadge(r.source)+"</td>"+
@@ -691,7 +696,14 @@ function renderStore(){
     "</tr>";
   }).join("");
 
-  if(focusVisit){ setTimeout(function(){ var fr=document.querySelector(".focus-row"); if(fr) fr.scrollIntoView({block:"center"}); },50); }
+  if(focusVisit){
+    setTimeout(function(){ var fr=document.querySelector(".focus-row"); if(fr) fr.scrollIntoView({block:"center"}); },50);
+    // 強調は一度だけ: URLの visit 指定を外し（再読み込みで再度黄色にならない）、数秒後に黄色と枠を消す
+    if(!window._focusTimer){
+      try{ var u=new URL(location.href); u.searchParams.delete("visit"); history.replaceState(null,"",u.pathname+u.search+u.hash); }catch(e){}
+      window._focusTimer=setTimeout(function(){ focusVisit=""; [].forEach.call(document.querySelectorAll(".focus-row"),function(tr){ tr.classList.add("focus-fade"); tr.classList.remove("focus-row"); }); },3000);
+    }
+  }
   // 未取得のカードブランドを Stripe から取得（保存キャッシュ）。表示中の行のみ。
   enrichBrands(rows.slice());
 }
