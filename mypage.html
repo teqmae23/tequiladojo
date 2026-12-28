@@ -218,6 +218,25 @@ select.fi{min-width:80px}
 /* ブラインド結果モーダル */
 #blind-modal{display:none;position:fixed;inset:0;background:rgba(24,17,10,.55);z-index:200;align-items:center;justify-content:center;padding:16px}
 #blind-modal.open{display:flex}
+/* 奢り実績 */
+.treat-hist-btn{margin-left:8px;background:#fdf0d0;color:var(--gold-d);border:1px solid rgba(184,134,11,.35);font-size:11px;font-weight:600;padding:3px 10px;border-radius:12px;cursor:pointer;font-family:inherit;white-space:nowrap}
+.treat-hist-btn:hover{background:#f8e3b0}
+#treat-hist-modal{display:none;position:fixed;inset:0;background:rgba(24,17,10,.55);z-index:200;align-items:center;justify-content:center;padding:16px}
+#treat-hist-modal.open{display:flex}
+.th-tabs{display:flex;gap:6px;padding:10px 16px 0;flex-wrap:wrap}
+.th-tab{border:1px solid var(--border);background:var(--white);color:var(--ink3);font-size:12px;padding:4px 12px;border-radius:14px;cursor:pointer;font-family:inherit}
+.th-tab.on{background:var(--ink);color:#fff;border-color:var(--ink)}
+.th-row{display:flex;gap:10px;align-items:flex-start;padding:10px 0;border-bottom:1px solid var(--border)}
+.th-row:last-child{border-bottom:none}
+.th-kind{flex-shrink:0;font-size:10px;font-weight:700;padding:3px 8px;border-radius:10px;white-space:nowrap;margin-top:1px}
+.th-kind.online{background:#e7f0ff;color:#0c447c}
+.th-kind.visit{background:#fdf0d0;color:var(--gold-d)}
+.th-main{flex:1;min-width:0}
+.th-date{font-size:11px;color:var(--ink3)}
+.th-to{font-size:13px;font-weight:600;margin-top:2px}
+.th-item{font-size:12px;color:var(--ink2,#5a4a3a);margin-top:2px}
+.th-amt{flex-shrink:0;font-family:var(--mono);font-size:13px;font-weight:700}
+.th-sum{font-size:12px;color:var(--ink3);padding:4px 0 8px}
 .bm-panel{background:var(--white);border-radius:var(--rl);width:100%;max-width:480px;max-height:90vh;overflow-y:auto;box-shadow:var(--shadow-lg)}
 .bm-header{display:flex;align-items:center;padding:14px 16px;border-bottom:1px solid var(--border);gap:10px}
 .bm-title{font-family:var(--serif);font-size:18px;font-weight:600;flex:1}
@@ -405,6 +424,7 @@ select.fi{min-width:80px}
     <div class="sec-header">
       <span class="sec-title" data-i18n="mp_visit_hist">来場履歴</span>
       <span class="sec-count" id="list-count">0件</span>
+      <button type="button" class="treat-hist-btn" id="treat-hist-btn" onclick="openTreatHist()" title="オンライン奢り・来場奢りの履歴">🎁 奢り実績 <span id="treat-hist-count">0</span>件</button>
       <div id="visit-status-bar" style="margin-left:auto;min-height:24px;display:flex;align-items:center;"></div>
     </div>
     <!-- フィルター -->
@@ -432,6 +452,18 @@ select.fi{min-width:80px}
       <button class="bm-close" onclick="closeBlindModal()">閉じる</button>
     </div>
     <div class="bm-body" id="blind-modal-body"></div>
+  </div>
+</div>
+
+<!-- 奢り実績モーダル（オンライン奢り／来場奢り） -->
+<div id="treat-hist-modal">
+  <div class="bm-panel">
+    <div class="bm-header">
+      <span class="bm-title">🎁 奢り実績</span>
+      <button class="bm-close" onclick="closeTreatHist()">閉じる</button>
+    </div>
+    <div class="th-tabs" id="treat-hist-tabs"></div>
+    <div class="bm-body" id="treat-hist-body"></div>
   </div>
 </div>
 
@@ -513,7 +545,9 @@ async function submitCheckin(token){
 let currentMember=null;   // Firestoreのmembersドキュメント
 let _mpLoaded=false;      // 来場データ読み込み完了フラグ（言語切替時の再描画ガード）
 let _mpPreviewId=null;    // 管理者プレビュー時の対象会員docID（getMemberActivity等に渡す）
-let allVisits=[];         // 当会員の全来場
+let allVisits=[];         // 当会員の全来場（オンライン奢りの仮想来場を除く）
+let allVirtualVisits=[];  // オンライン奢りの仮想来場（奢り者の売上計上用）
+function _isVirtualVisit(v){ return !!(v&&(v.virtual===true||v.isOnlineTreatPayer===true)); }
 let allOrders=[];         // 当会員の全注文（全来場分）
 let allProducts=[];       // 定番品マスタ
 let allBlindResults=[];   // 当会員の全ブラインド結果
@@ -1025,7 +1059,12 @@ async function loadMyData(memberId){
     return;
   }
 
-  allVisits=(act.visits||[]).slice();
+  // オンライン奢りの売上計上用「仮想来場」(virtual) は実来場ではないため来場履歴から除外し、奢り実績へ回す
+  allVirtualVisits=(act.visits||[]).filter(_isVirtualVisit);
+  allVisits=(act.visits||[]).filter(v=>!_isVirtualVisit(v));
+  // orders / blindResults / 同席情報はサーバー（getMemberActivity）が本人分をまとめて返す
+  allOrders=(act.orders||[]).filter(o=>!(o.served===0||o.served==='0')); // キャンセル済は履歴に出さない
+  updateTreatHistCount();
 
   // visitDateがない古いデータのチェック
   const noDate=allVisits.filter(v=>!v.visitDate&&!v.visitTime);
@@ -1048,8 +1087,6 @@ async function loadMyData(memberId){
     return db2.localeCompare(da);
   });
 
-  // orders / blindResults / 同席情報はサーバー（getMemberActivity）が本人分をまとめて返す
-  allOrders=(act.orders||[]).filter(o=>!(o.served===0||o.served==='0')); // キャンセル済は履歴に出さない
 
   // ordersにvisitKeyがあるか確認
   const ordersNoVisit=allOrders.filter(o=>!o.visitKey&&!o.visitId);
@@ -2001,7 +2038,7 @@ async function loadVisitStatus(memberId){
   if(!el||!memberId)return;
   try{
     var act=await fetchActivity(memberId);
-    var vs=(act.visits||[]).slice();
+    var vs=(act.visits||[]).filter(v=>!_isVirtualVisit(v)); // オンライン奢りの仮想来場は来場扱いしない
     // 「来場中」は「店舗が現在営業中で、その営業セッション日に未退場の来場がある」場合のみ。
     // 店舗の営業状態と無関係に未退場記録で判定すると、退場漏れの過去記録で常時「来場中」になる。
     var _openSession='';
@@ -2031,6 +2068,64 @@ async function loadVisitStatus(memberId){
     }
   }catch(e){console.warn('loadVisitStatus:',e);}
 }
+
+// ─── 奢り実績（本人が奢った履歴。オンライン奢り／来場奢りを区別） ───
+var _treatHistFilter='all';
+function getTreatRecords(){
+  var recs=[];
+  (allOrders||[]).forEach(function(o){
+    if(!o||!o.isGiftPayer) return;
+    var online=!!o.isOnlineTreatPayer;
+    var date=String(o.orderDate||(o.visitKey||o.visitId||'').slice(0,6)||'');
+    recs.push({
+      kind: online?'online':'visit',
+      date: date, time: String(o.orderTime||''),
+      to: (o.giftTo||[]).map(function(r){return r&&r.name;}).filter(Boolean),
+      count: o.giftCount||((o.giftTo||[]).length)||1,
+      name: o.productName||'', qty: o.qty, unit: o.unit||'',
+      amt: calcOrderAmt(o)
+    });
+  });
+  recs.sort(function(a,b){ return (b.date+b.time).localeCompare(a.date+a.time); });
+  return recs;
+}
+function updateTreatHistCount(){
+  var el=document.getElementById('treat-hist-count');
+  if(el) el.textContent=getTreatRecords().length;
+}
+function openTreatHist(){
+  _treatHistFilter='all';
+  renderTreatHist();
+  document.getElementById('treat-hist-modal').classList.add('open');
+}
+function closeTreatHist(){ document.getElementById('treat-hist-modal').classList.remove('open'); }
+function setTreatHistFilter(f){ _treatHistFilter=f; renderTreatHist(); }
+function renderTreatHist(){
+  var all=getTreatRecords();
+  var nOn=all.filter(function(r){return r.kind==='online';}).length, nVi=all.length-nOn;
+  var tabs=[['all','すべて',all.length],['online','🥃 オンライン奢り',nOn],['visit','🏮 来場奢り',nVi]];
+  document.getElementById('treat-hist-tabs').innerHTML=tabs.map(function(t){
+    return '<button type="button" class="th-tab'+(_treatHistFilter===t[0]?' on':'')+'" onclick="setTreatHistFilter(\''+t[0]+'\')">'+t[1]+' '+t[2]+'</button>';
+  }).join('');
+  var recs=_treatHistFilter==='all'?all:all.filter(function(r){return r.kind===_treatHistFilter;});
+  var body=document.getElementById('treat-hist-body');
+  if(!recs.length){ body.innerHTML='<div class="empty" style="padding:20px 0"><div class="empty-icon">🎁</div>奢り実績はまだありません</div>'; return; }
+  var total=recs.reduce(function(s,r){return s+(r.amt||0);},0);
+  body.innerHTML='<div class="th-sum">'+recs.length+'件　合計 '+fmtAmt(total)+'</div>'+recs.map(function(r){
+    var kind=r.kind==='online'?'<span class="th-kind online">🥃 オンライン</span>':'<span class="th-kind visit">🏮 来場</span>';
+    var to=r.to.length?esc(r.to.join('、'))+' さんへ':(r.count+'名へ');
+    var qty=(r.qty!=null&&r.qty!=='')?(' '+esc(String(r.qty))+esc(r.unit)):'';
+    var cnt=r.count>1?(' ×'+r.count):'';
+    return '<div class="th-row">'+kind
+      +'<div class="th-main"><div class="th-date">'+esc(fmtDate(r.date))+(r.time?' '+esc(fmtTime(r.time)):'')+'</div>'
+      +'<div class="th-to">'+to+'</div>'
+      +'<div class="th-item">'+esc(r.name)+qty+cnt+'</div></div>'
+      +'<div class="th-amt">'+fmtAmt(r.amt)+'</div></div>';
+  }).join('');
+}
+document.getElementById('treat-hist-modal').addEventListener('click',function(e){
+  if(e.target===document.getElementById('treat-hist-modal')) closeTreatHist();
+});
 
 function closeBlindModal(){
   document.getElementById('blind-modal').classList.remove('open');
