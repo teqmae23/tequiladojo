@@ -769,12 +769,24 @@ function renderPastItems(){
   if(w) w.style.display=all.length?'block':'none';
 }
 // セミナー参加登録のご案内バナー（自分が参加登録したセミナー）
-async function loadSeminarBanners(){
+// previewMemberDoc: 管理者プレビュー時は対象会員のdoc。ログイン中の管理者自身ではなく、
+// 表示中の会員が参加登録したセミナーだけを出す（参加していない会員に他人の参加履歴を出さない）。
+async function loadSeminarBanners(previewMemberDoc){
   try{
     const box=document.getElementById('seminar-banners'); if(!box) return;
     const u=firebase.auth().currentUser; if(!u) return;
-    const snap=await db.collection('seminarMyJoins').where('uid','==',u.uid).get();
-    let arr=snap.docs.map(d=>d.data());
+    const col=db.collection('seminarMyJoins');
+    const seen={}; let arr=[];
+    const add=snap=>snap.docs.forEach(d=>{ if(!seen[d.id]){ seen[d.id]=1; arr.push(d.data()); } });
+    if(previewMemberDoc){
+      const puid=previewMemberDoc.authUid?String(previewMemberDoc.authUid):'';
+      if(puid) add(await col.where('uid','==',puid).get());
+      // スタッフ代理登録(uid無し・会員IDのみ)も対象会員分は拾う
+      const pmids=[previewMemberDoc.displayId, previewMemberDoc.memberId, previewMemberDoc.id].filter(Boolean).map(String).filter((v,i,a)=>a.indexOf(v)===i);
+      for(const m of pmids){ try{ add(await col.where('memberId','==',m).get()); }catch(e){} }
+    }else{
+      add(await col.where('uid','==',u.uid).get());
+    }
     if(!arr.length){ box.innerHTML=''; _pastItems.seminars=[]; renderPastItems(); return; }
     const esc=s=>String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
     const todayJST=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Tokyo',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
@@ -914,7 +926,7 @@ async function initMyPage(user){
     if(_previewMemberDoc){ memberDoc=_previewMemberDoc; memberId=_previewMemberId; }
     // 公開中イベントのバナー（この会員が閲覧できるものだけ表示）
     loadEventBanners(memberDoc);
-    loadSeminarBanners(); // セミナー参加登録のご案内
+    loadSeminarBanners(_previewMemberDoc); // セミナー参加登録のご案内（プレビュー時は対象会員の分）
     // 管理者プレビュー: pendingメンバーは自動的にactiveに修正
     if(_previewMemberDoc && _previewMemberDoc.status==='pending'){
       try{
