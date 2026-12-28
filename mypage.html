@@ -236,6 +236,8 @@ select.fi{min-width:80px}
 .th-to{font-size:13px;font-weight:600;margin-top:2px}
 .th-item{font-size:12px;color:var(--ink2,#5a4a3a);margin-top:2px}
 .th-amt{flex-shrink:0;font-family:var(--mono);font-size:13px;font-weight:700}
+.th-cta{display:block;text-align:center;margin:14px 0 4px;padding:11px 14px;border-radius:11px;background:linear-gradient(135deg,#b8471f,#e26a2c);color:#fff;font-size:14px;font-weight:700;text-decoration:none}
+.th-cta:hover{filter:brightness(1.05)}
 .th-sum{font-size:12px;color:var(--ink3);padding:4px 0 8px}
 .bm-panel{background:var(--white);border-radius:var(--rl);width:100%;max-width:480px;max-height:90vh;overflow-y:auto;box-shadow:var(--shadow-lg)}
 .bm-header{display:flex;align-items:center;padding:14px 16px;border-bottom:1px solid var(--border);gap:10px}
@@ -2089,9 +2091,11 @@ function getTreatRecords(){
   recs.sort(function(a,b){ return (b.date+b.time).localeCompare(a.date+a.time); });
   return recs;
 }
+// 件数は人数分（2人に奢ったら2件）で数える
+function _treatCount(recs){ return recs.reduce(function(s,r){return s+(r.count||1);},0); }
 function updateTreatHistCount(){
   var el=document.getElementById('treat-hist-count');
-  if(el) el.textContent=getTreatRecords().length;
+  if(el) el.textContent=_treatCount(getTreatRecords());
 }
 function openTreatHist(){
   _treatHistFilter='all';
@@ -2102,16 +2106,18 @@ function closeTreatHist(){ document.getElementById('treat-hist-modal').classList
 function setTreatHistFilter(f){ _treatHistFilter=f; renderTreatHist(); }
 function renderTreatHist(){
   var all=getTreatRecords();
-  var nOn=all.filter(function(r){return r.kind==='online';}).length, nVi=all.length-nOn;
-  var tabs=[['all','すべて',all.length],['online','🥃 オンライン奢り',nOn],['visit','🏮 来場奢り',nVi]];
+  var nAll=_treatCount(all), nOn=_treatCount(all.filter(function(r){return r.kind==='online';})), nVi=nAll-nOn;
+  var tabs=[['all','すべて',nAll],['online','🥃 オンライン奢り',nOn],['visit','🏮 来場奢り',nVi]];
   document.getElementById('treat-hist-tabs').innerHTML=tabs.map(function(t){
     return '<button type="button" class="th-tab'+(_treatHistFilter===t[0]?' on':'')+'" onclick="setTreatHistFilter(\''+t[0]+'\')">'+t[1]+' '+t[2]+'</button>';
   }).join('');
   var recs=_treatHistFilter==='all'?all:all.filter(function(r){return r.kind===_treatHistFilter;});
   var body=document.getElementById('treat-hist-body');
-  if(!recs.length){ body.innerHTML='<div class="empty" style="padding:20px 0"><div class="empty-icon">🎁</div>奢り実績はまだありません</div>'; return; }
+  // オンライン奢り実績の下に「オンラインで奢る」ボタン（来場奢りタブ以外で表示）
+  var cta=_treatHistFilter==='visit'?'':'<a class="th-cta" href="/member_treat.html">🥃 オンラインで奢る</a>';
+  if(!recs.length){ body.innerHTML='<div class="empty" style="padding:20px 0"><div class="empty-icon">🎁</div>奢り実績はまだありません</div>'+cta; return; }
   var total=recs.reduce(function(s,r){return s+(r.amt||0);},0);
-  body.innerHTML='<div class="th-sum">'+recs.length+'件　合計 '+fmtAmt(total)+'</div>'+recs.map(function(r){
+  body.innerHTML='<div class="th-sum">'+_treatCount(recs)+'件　合計 '+fmtAmt(total)+'</div>'+recs.map(function(r){
     var kind=r.kind==='online'?'<span class="th-kind online">🥃 オンライン</span>':'<span class="th-kind visit">🏮 来場</span>';
     var to=r.to.length?esc(r.to.join('、'))+' さんへ':(r.count+'名へ');
     var qty=(r.qty!=null&&r.qty!=='')?(' '+esc(String(r.qty))+esc(r.unit)):'';
@@ -2121,7 +2127,7 @@ function renderTreatHist(){
       +'<div class="th-to">'+to+'</div>'
       +'<div class="th-item">'+esc(r.name)+qty+cnt+'</div></div>'
       +'<div class="th-amt">'+fmtAmt(r.amt)+'</div></div>';
-  }).join('');
+  }).join('')+cta;
 }
 document.getElementById('treat-hist-modal').addEventListener('click',function(e){
   if(e.target===document.getElementById('treat-hist-modal')) closeTreatHist();
