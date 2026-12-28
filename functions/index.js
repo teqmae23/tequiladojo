@@ -3224,6 +3224,41 @@ exports.cancelOnlineTreat = functions
     return { ok: true, refundId: refundId };
   });
 
+// 管理者が奢りのステータスを後から手動で変更する（奢り管理の「ステータス変更」）。
+// 状態の付け替えのみで、返金・注文作成・売上計上などの副作用は一切行わない。
+// 例: 実際は提供済みなのに「承認済」「提供準備中」のまま止まった奢りを「提供済み」に直す。
+const TREAT_MANUAL_STATUSES = ['created', 'paid', 'approved', 'drinking', 'served', 'cancelled'];
+const TREAT_STATUS_TS_FIELD = { paid: 'paidAt', approved: 'approvedAt', drinking: 'drinkAt', served: 'servedAt', cancelled: 'cancelledAt' };
+exports.setOnlineTreatStatus = functions
+  .https.onCall(async (data, context) => {
+    if (!context.auth || (context.auth.token.role !== 'owner' && context.auth.token.role !== 'staff')) {
+      throw new functions.https.HttpsError('permission-denied', 'スタッフ権限が必要です');
+    }
+    const treatId = String((data && data.treatId) || '');
+    const status = String((data && data.status) || '');
+    if (!treatId) throw new functions.https.HttpsError('invalid-argument', 'treatId が必要です');
+    if (TREAT_MANUAL_STATUSES.indexOf(status) < 0) throw new functions.https.HttpsError('invalid-argument', '不正なステータスです: ' + status);
+    const tref = db.collection('onlineTreats').doc(treatId);
+    const tsnap = await tref.get();
+    if (!tsnap.exists) throw new functions.https.HttpsError('not-found', '奢りが見つかりません');
+    const t = tsnap.data();
+    const from = t.status || '';
+    if (from === status) return { ok: true, unchanged: true };
+    const now = admin.firestore.FieldValue.serverTimestamp();
+    const upd = {
+      status: status,
+      statusManualAt: now,
+      statusManualByUid: context.auth.uid,
+      statusHistory: admin.firestore.FieldValue.arrayUnion({
+        from: from, to: status, byUid: context.auth.uid, at: admin.firestore.Timestamp.now(), manual: true,
+      }),
+    };
+    const tsField = TREAT_STATUS_TS_FIELD[status];
+    if (tsField && !t[tsField]) upd[tsField] = now;
+    await tref.update(upd);
+    return { ok: true, from: from, to: status };
+  });
+
 // 受取会員が奢りに返信（100字以内）。奢り履歴に残る。
 exports.replyOnlineTreat = functions
   .https.onCall(async (data, context) => {

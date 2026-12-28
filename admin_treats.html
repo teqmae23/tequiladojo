@@ -50,6 +50,9 @@ button{cursor:pointer;font-family:var(--sans)}
 .c-acts button{flex:0 0 auto;font-size:13px;font-weight:700;border-radius:18px;padding:8px 18px;border:none}
 .btn-ok{background:var(--gold-d);color:#fff}
 .btn-cancel{background:var(--red-l);color:var(--red);border:1px solid #e0b0a5!important}
+.c-stchg{display:flex;align-items:center;gap:6px;margin-top:10px;padding-top:9px;border-top:1px dashed #e3dccb;font-size:12px;color:var(--ink3);flex-wrap:wrap}
+.c-stchg select{font-size:13px;padding:5px 8px;border-radius:8px;border:1px solid #d8cfba;background:#fff}
+.c-stchg button{font-size:12px;font-weight:700;border-radius:14px;padding:6px 14px;border:1px solid #c9bfa6;background:#fff;color:var(--ink2,#333)}
 .ec{text-align:center;color:var(--ink3);font-size:13px;padding:36px 0}
 /* 日付ごとのツリー */
 .toplinks{display:flex;justify-content:flex-end;margin-bottom:10px}
@@ -185,11 +188,17 @@ function cardHtml(t, withActions){
     acts='<div class="c-acts"><button class="btn-ok" onclick="drink(\''+esc(t.treatId)+'\',this)">🥃 飲む（提供へ）</button>'
       +'<button class="btn-cancel" onclick="cancel(\''+esc(t.treatId)+'\',this)">キャンセル（返金）</button></div>';
   }
+  // 管理者による手動ステータス変更（副作用なし：返金・注文作成・売上計上は行わない）
+  var opts=['created','paid','approved','drinking','served','cancelled'].map(function(s){
+    return '<option value="'+s+'"'+(s===t.status?' selected':'')+'>'+esc(stLabel(s))+'</option>';
+  }).join('');
+  var stchg='<div class="c-stchg">ステータス変更: <select id="stsel-'+esc(t.treatId||t.id)+'">'+opts+'</select>'
+    +'<button onclick="changeStatus(\''+esc(t.treatId||t.id)+'\',this)">変更</button></div>';
   return '<div class="card"><div class="c-top"><span class="c-who">'+esc(t.fromMemberName||'')+' → '+esc(t.toMemberName||'')+'</span>'
     +'<span class="st st-'+t.status+'">'+stLabel(t.status)+'</span>'+closed+'</div>'
     +'<div class="c-meta">'+treatLine(t)+' ／ <b>'+amt+'</b></div>'
     +'<div class="c-sub">'+esc(sub)+(t.refundId?' ／ 返金済':'')+'</div>'
-    +msg+rep+acts+'</div>';
+    +msg+rep+acts+stchg+'</div>';
 }
 // ── 日付ごとのツリー表示（明細は「〇 → 〇」だけ。クリックで内容を展開） ──
 var openDates={}, openItems={}, _dateInit={};
@@ -279,6 +288,19 @@ async function checkPay(id,btn){
     if(box) box.textContent=lines.join('\n');
     if(r.recovered) toast('Stripe 上は支払い済みでした。承認待ちに戻しました。');
   }catch(e){ if(box) box.textContent='確認できませんでした: '+((e&&e.message)||e); }
+  finally{ btn.disabled=false; btn.textContent=prev; }
+}
+// 管理者がステータスを手動で付け替える（Cloud Functions: setOnlineTreatStatus）
+async function changeStatus(id,btn){
+  var sel=g('stsel-'+id); if(!sel) return;
+  var to=sel.value, t=allTreats.filter(function(x){return (x.treatId||x.id)===id;})[0]||{};
+  if(t.status===to){ toast('ステータスは変わっていません'); return; }
+  var note='ステータスを「'+stLabel(t.status)+'」→「'+stLabel(to)+'」に変更しますか？\n\n※ 表示上の状態を変えるだけです。返金・注文作成・売上計上は行いません。';
+  if(to==='cancelled') note+='\n※ 返金が必要な場合は Stripe で別途返金してください。';
+  if(!confirm(note)){ sel.value=t.status; return; }
+  btn.disabled=true; var prev=btn.textContent; btn.textContent='変更中…';
+  try{ await fnsC.httpsCallable('setOnlineTreatStatus')({treatId:id,status:to}); toast('ステータスを「'+stLabel(to)+'」に変更しました'); }
+  catch(e){ toast('変更できません: '+((e&&e.message)||e),'err'); sel.value=t.status; }
   finally{ btn.disabled=false; btn.textContent=prev; }
 }
 async function cancel(id,btn){
