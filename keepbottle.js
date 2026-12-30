@@ -6,10 +6,10 @@
  *
  * Phase 1: キープボトル購入
  *   KB.openPurchase(ctx) … 購入モーダルを開き、確定で
- *     - keepBottles を作成（オーナー最大6人）
+ *     - keepBottles を作成（購入者全員＝オーナー、最大6人）
  *     - 在庫ボトル(bottleData)を選んだ場合は status を ended に更新
  *     - keepBottleLog に purchase を記録
- *     - 支払者の来店へ購入注文(productType:'keep', 定価)を差し込む
+ *     - 購入者それぞれの来店へ、均等割りした購入注文(productType:'keep')を差し込む
  *
  * 依存: firebase(compat), bottle-weight.js(BottleWeight), (任意) window.writeJournal
  * ============================================================================ */
@@ -50,7 +50,8 @@ window.KB = (function () {
   }
 
   // ── 注文差し込み（ID採番は通常注文と衝突しないよう counters/orderSeq を使用） ──
-  async function injectOrders(useDate, entries) {
+  // extraBatch を渡すと、そのバッチの書き込みと注文を同時に（全部成功か全部失敗で）コミットする。
+  async function injectOrders(useDate, entries, extraBatch) {
     if (!entries || !entries.length) return [];
     var _db = db();
     var counterRef = _db.collection('counters').doc('orderSeq');
@@ -73,7 +74,7 @@ window.KB = (function () {
       tx.set(counterRef, upd, { merge: true });
       return start;
     });
-    var c = seqStart, batch = _db.batch(), written = [];
+    var c = seqStart, batch = extraBatch || _db.batch(), written = [];
     entries.forEach(function (e) {
       var docId = useDate + pad(++c, 3);
       var data = Object.assign({ orderDate: useDate }, e);
@@ -106,7 +107,10 @@ window.KB = (function () {
   // 購入モーダル
   // ========================================================================
   var _ctx = null;      // openPurchase の引数
-  var _owners = [];     // [{id, name}]
+  // 購入者・オーナー: [{visitId, memberId, name, charge}]
+  //   charge=true の人で販売価格を均等割りし、各自の来店(visitId)に課金する。
+  //   memberId を持つ全員が userMemberIds（オーナー）になる。visitId の無い人には課金できない。
+  var _owners = [];
   var _mode = 'master'; // 'master'（NOMでボトルマスタ検索）| 'stock' | 'direct'
   var _masterList = {}; // NOM検索結果 id→master doc
   var _masterSel = null;// 選択したマスタボトル
@@ -150,8 +154,11 @@ window.KB = (function () {
       '<div style="width:100%;max-width:520px;background:#fff;border-radius:12px;box-shadow:0 10px 40px rgba(0,0,0,.3);margin-top:24px">' +
       '<div style="display:flex;align-items:center;padding:14px 18px;border-bottom:1px solid #eee;font-weight:700;font-size:16px">🍾 キープボトル購入<button id="kb-x" style="margin-left:auto;border:none;background:none;font-size:20px;cursor:pointer;color:#999">✕</button></div>' +
       '<div style="padding:16px 18px;max-height:70vh;overflow-y:auto">' +
-        '<div style="font-size:12px;color:#666;margin-bottom:4px">支払者（この来店の伝票に購入代金を計上）</div>' +
-        '<select id="kb-payer" style="width:100%;padding:9px;border:1px solid #ccc;border-radius:6px;font-size:14px;margin-bottom:14px"></select>' +
+        '<div style="font-size:12px;color:#666;margin-bottom:4px">購入者（複数選択可・全員がオーナーになり均等割りで課金／最大' + MAX_OWNERS + '人）<span id="kb-owner-cnt" style="color:#999"></span></div>' +
+        '<div id="kb-visit-owners" style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px"></div>' +
+        '<input id="kb-owner-search" placeholder="会員ID・氏名で検索して追加..." style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;font-size:13px">' +
+        '<div id="kb-owner-results" style="border:1px solid #eee;border-radius:6px;margin-top:4px;max-height:160px;overflow-y:auto;display:none"></div>' +
+        '<div id="kb-owner-chips" style="margin:8px 0 14px"></div>' +
 
         '<div style="font-size:12px;color:#666;margin-bottom:4px">ボトル</div>' +
         '<div style="display:flex;gap:12px;margin-bottom:8px;font-size:13px;flex-wrap:wrap">' +
@@ -193,12 +200,8 @@ window.KB = (function () {
           '<div style="flex:1"><div style="font-size:12px;color:#666;margin-bottom:4px">初回重量（g・任意）</div><input id="kb-weight" type="number" style="width:100%;padding:9px;border:1px solid #ccc;border-radius:6px;font-size:14px"><div id="kb-remain-hint" style="font-size:10px;color:#999;margin-top:2px"></div></div>' +
         '</div>' +
 
-        '<div style="font-size:12px;color:#666;margin:14px 0 4px">オーナー（最大' + MAX_OWNERS + '人）<span id="kb-owner-cnt" style="color:#999"></span></div>' +
-        '<div id="kb-owner-chips" style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px"></div>' +
-        '<div style="font-size:11px;color:#888;margin-bottom:3px">当日来場者から追加：</div>' +
-        '<div id="kb-visit-owners" style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px"></div>' +
-        '<input id="kb-owner-search" placeholder="会員ID・氏名で検索して追加..." style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;font-size:13px">' +
-        '<div id="kb-owner-results" style="border:1px solid #eee;border-radius:6px;margin-top:4px;max-height:160px;overflow-y:auto;display:none"></div>' +
+        '<div style="font-size:12px;color:#666;margin:12px 0 4px">保管場所（任意）</div>' +
+        '<input id="kb-location" placeholder="例: キープ棚A-3" style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;font-size:13px">' +
 
         '<div id="kb-err" style="color:#c0392b;font-size:12px;min-height:16px;margin-top:10px"></div>' +
       '</div>' +
@@ -297,7 +300,8 @@ window.KB = (function () {
     } else {
       hint.textContent = '仕入れ価格が無いため手入力';
     }
-    priceEl.oninput = function () { priceEl.dataset.auto = '0'; };
+    priceEl.oninput = function () { priceEl.dataset.auto = '0'; renderOwnerChips(); };
+    renderOwnerChips();
   }
   function recalcRemainHint() {
     var info = currentBottleInfo();
@@ -310,35 +314,72 @@ window.KB = (function () {
     hint.textContent = ml != null ? ('残量 ≒ ' + ml + 'ml') : '換算不可(度数/空瓶重量不足)';
   }
 
+  function chargedOwners() { return _owners.filter(function (o) { return o.charge && o.visitId; }); }
+  // 均等割り。1円の位を切り上げて全員同額（10円単位）にする。1人のときは販売価格のまま。
+  // 切り上げのため、合計は販売価格を少し上回ることがある（例: 10,000円÷3人 → 3,340円×3）。
+  function splitPrice(price, n) {
+    var each = n > 1 ? Math.ceil(price / n / 10) * 10 : price, out = [];
+    for (var i = 0; i < n; i++) out.push(each);
+    return out;
+  }
+  function purchaseLineName(bottleName, n) {
+    return 'キープボトル購入（' + bottleName + '）' + (n > 1 ? '1/' + n : '');
+  }
+
   function renderOwnerChips() {
     var box = document.getElementById('kb-owner-chips');
     document.getElementById('kb-owner-cnt').textContent = ' ' + _owners.length + '/' + MAX_OWNERS;
-    box.innerHTML = _owners.map(function (o) {
-      return '<span style="display:inline-flex;align-items:center;gap:4px;background:#efe3d4;color:#7a5610;border-radius:14px;padding:3px 10px;font-size:12px">' + esc(o.name) + '<b data-rm="' + esc(o.id) + '" style="cursor:pointer;color:#a06a20">×</b></span>';
-    }).join('') || '<span style="font-size:12px;color:#bbb">未選択</span>';
+    var price = num(document.getElementById('kb-price').value);
+    var charged = chargedOwners();
+    var shares = (price != null && price >= 0 && charged.length) ? splitPrice(Math.round(price), charged.length) : null;
+    box.innerHTML = _owners.map(function (o, i) {
+      var ci = charged.indexOf(o);
+      var amt = !o.visitId ? '来店なし・課金なし'
+        : (ci < 0 ? '課金なし' : (shares ? '¥' + shares[ci].toLocaleString() : '課金') + (charged.length > 1 ? '（1/' + charged.length + '）' : ''));
+      return '<div style="display:flex;align-items:center;gap:8px;background:#faf6ee;border-radius:6px;padding:6px 10px;margin-bottom:4px;font-size:13px">' +
+        '<span style="flex:1;color:#7a5610;font-weight:600">' + esc(o.name) + (o.memberId ? '' : '<span style="font-weight:400;font-size:11px;color:#999"> ※会員でないためオーナー登録なし</span>') + '</span>' +
+        '<span style="color:' + (ci < 0 ? '#999' : '#333') + '">' + amt + '</span>' +
+        (o.visitId && o.memberId ? '<button type="button" data-ch="' + i + '" style="border:1px solid #ccc;background:#fff;border-radius:5px;padding:3px 7px;font-size:11px;cursor:pointer">' + (o.charge ? '課金しない' : '課金する') + '</button>' : '') +
+        '<b data-rm="' + i + '" style="cursor:pointer;color:#a06a20;padding:0 4px">×</b></div>';
+    }).join('') || '<span style="font-size:12px;color:#bbb">購入者が未選択です</span>';
     Array.prototype.forEach.call(box.querySelectorAll('[data-rm]'), function (x) {
-      x.addEventListener('click', function () { removeOwner(this.getAttribute('data-rm')); });
+      x.addEventListener('click', function () { _owners.splice(parseInt(this.getAttribute('data-rm')), 1); setErr(''); refreshOwners(); });
+    });
+    Array.prototype.forEach.call(box.querySelectorAll('[data-ch]'), function (x) {
+      x.addEventListener('click', function () { var o = _owners[parseInt(this.getAttribute('data-ch'))]; o.charge = !o.charge; setErr(''); refreshOwners(); });
     });
   }
-  function addOwner(id, name) {
-    if (!id) return;
-    if (_owners.find(function (o) { return o.id === id; })) return;
-    if (_owners.length >= MAX_OWNERS) { setErr('オーナーは最大' + MAX_OWNERS + '人までです'); return; }
-    _owners.push({ id: id, name: name || id });
-    setErr(''); renderOwnerChips();
+  function refreshOwners() { renderVisitOwnerButtons(); renderOwnerChips(); }
+  function pushOwner(o) {
+    if (o.memberId && _owners.some(function (x) { return x.memberId === o.memberId; })) { setErr(o.name + ' さんは追加済みです'); return; }
+    if (_owners.length >= MAX_OWNERS) { setErr('購入者・オーナーは最大' + MAX_OWNERS + '人までです'); return; }
+    _owners.push(o); setErr('');
   }
-  function removeOwner(id) { _owners = _owners.filter(function (o) { return o.id !== id; }); renderOwnerChips(); }
+  function toggleVisit(visitId) {
+    var i = _owners.findIndex(function (o) { return o.visitId === visitId; });
+    if (i >= 0) { _owners.splice(i, 1); setErr(''); return; }
+    var v = (_ctx.visits || []).find(function (x) { return x.id === visitId; });
+    if (v) pushOwner({ visitId: v.id, memberId: v.memberId || null, name: v.name || v.id, charge: true });
+  }
+  // 会員検索からの追加: 来店中ならその来店に課金、来店していなければオーナー登録のみ（課金なし）
+  function addMember(id, name) {
+    if (!id) return;
+    var v = (_ctx.visits || []).find(function (x) { return x.memberId === id; });
+    if (v) pushOwner({ visitId: v.id, memberId: id, name: v.name || name || id, charge: true });
+    else pushOwner({ visitId: null, memberId: id, name: name || id, charge: false });
+  }
 
   function memberDisp(m) { return m.nickname || m.name || m.displayId || m.memberId || m.id; }
   function renderVisitOwnerButtons() {
     var box = document.getElementById('kb-visit-owners');
-    var vs = (_ctx.visits || []).filter(function (v) { return v.memberId; });
-    if (!vs.length) { box.innerHTML = '<span style="font-size:11px;color:#bbb">会員の来場者なし</span>'; return; }
+    var vs = (_ctx.visits || []);
+    if (!vs.length) { box.innerHTML = '<span style="font-size:11px;color:#bbb">来場者がいません</span>'; return; }
     box.innerHTML = vs.map(function (v) {
-      return '<button type="button" data-add="' + esc(v.memberId) + '" data-nm="' + esc(v.name || v.memberId) + '" style="border:1px solid #ccc;background:#fafafa;border-radius:14px;padding:3px 10px;font-size:12px;cursor:pointer">＋' + esc(v.name || v.memberId) + '</button>';
+      var on = _owners.some(function (o) { return o.visitId === v.id; });
+      return '<button type="button" data-vid="' + esc(v.id) + '" style="border:1px solid ' + (on ? '#7a5610;background:#7a5610;color:#fff' : '#ccc;background:#fafafa;color:#333') + ';border-radius:14px;padding:5px 11px;font-size:12px;cursor:pointer">' + (on ? '✓ ' : '＋') + esc(v.name || v.id) + '</button>';
     }).join('');
-    Array.prototype.forEach.call(box.querySelectorAll('[data-add]'), function (b) {
-      b.addEventListener('click', function () { addOwner(this.getAttribute('data-add'), this.getAttribute('data-nm')); });
+    Array.prototype.forEach.call(box.querySelectorAll('[data-vid]'), function (b) {
+      b.addEventListener('click', function () { toggleVisit(this.getAttribute('data-vid')); refreshOwners(); });
     });
   }
   function renderOwnerResults() {
@@ -346,15 +387,16 @@ window.KB = (function () {
     var box = document.getElementById('kb-owner-results');
     if (!q) { box.style.display = 'none'; return; }
     var list = (_ctx.members || []).filter(function (m) {
-      return (String(m.id) + ' ' + (m.memberId || '') + ' ' + (m.nickname || '') + ' ' + (m.name || '')).toLowerCase().indexOf(q) >= 0;
+      return (String(m.id) + ' ' + (m.memberId || '') + ' ' + (m.displayId || '') + ' ' + (m.nickname || '') + ' ' + (m.name || '')).toLowerCase().indexOf(q) >= 0;
     }).slice(0, 30);
     box.innerHTML = list.length ? list.map(function (m) {
-      return '<div data-mid="' + esc(m.id) + '" data-nm="' + esc(memberDisp(m)) + '" style="padding:7px 10px;border-bottom:1px solid #f0f0f0;cursor:pointer;font-size:13px">' + esc(memberDisp(m)) + ' <span style="color:#aaa;font-size:11px">' + esc(m.memberId || m.id) + '</span></div>';
+      return '<div data-mid="' + esc(m.id) + '" data-nm="' + esc(memberDisp(m)) + '" style="padding:7px 10px;border-bottom:1px solid #f0f0f0;cursor:pointer;font-size:13px">' + esc(memberDisp(m)) + ' <span style="color:#aaa;font-size:11px">' + esc(m.displayId || m.memberId || m.id) + '</span></div>';
     }).join('') : '<div style="padding:8px;color:#aaa;font-size:12px">該当なし</div>';
     box.style.display = 'block';
     Array.prototype.forEach.call(box.querySelectorAll('[data-mid]'), function (r) {
       r.addEventListener('click', function () {
-        addOwner(this.getAttribute('data-mid'), this.getAttribute('data-nm'));
+        addMember(this.getAttribute('data-mid'), this.getAttribute('data-nm'));
+        refreshOwners();
         document.getElementById('kb-owner-search').value = ''; box.style.display = 'none';
       });
     });
@@ -367,30 +409,28 @@ window.KB = (function () {
     _ctx = ctx || {};
     ensureModal();
     _owners = [];
-    _mode = 'master';
+    _mode = _ctx.mode === 'stock' ? 'stock' : 'master';
     _masterSel = null; _masterList = {};
-    // 支払者
-    var payerSel = document.getElementById('kb-payer');
-    var payVisits = (_ctx.visits || []);
-    payerSel.innerHTML = payVisits.length
-      ? payVisits.map(function (v) { return '<option value="' + esc(v.id) + '">' + esc(v.name || v.id) + '</option>'; }).join('')
-      : '<option value="">（来場者がいません）</option>';
+    // 注文画面で選択済みの来場者をそのまま購入者にする。未選択なら空のまま（先頭の人を勝手に選ばない）。
+    setErr('');
+    (_ctx.selectedVisitIds || []).forEach(toggleVisit);
+    var preErr = document.getElementById('kb-err').textContent;
     // 在庫ボトル
     var bsel = document.getElementById('kb-bottle');
     var stock = (_ctx.stockBottles || []);
     bsel.innerHTML = stock.length
       ? stock.map(function (b) { return '<option value="' + esc(b.id) + '">' + esc(bName(b)) + (b.abv != null ? ' ' + b.abv + '%' : '') + (b.cost != null ? ' / 仕入' + Number(b.cost).toLocaleString() : '') + '</option>'; }).join('')
       : '<option value="">（在庫ボトルなし）</option>';
-    Array.prototype.forEach.call(document.querySelectorAll('input[name="kb-mode"]'), function (r) { r.checked = (r.value === 'master'); });
-    document.getElementById('kb-master-box').style.display = '';
-    document.getElementById('kb-stock-box').style.display = 'none';
+    Array.prototype.forEach.call(document.querySelectorAll('input[name="kb-mode"]'), function (r) { r.checked = (r.value === _mode); });
+    document.getElementById('kb-master-box').style.display = _mode === 'master' ? '' : 'none';
+    document.getElementById('kb-stock-box').style.display = _mode === 'stock' ? '' : 'none';
     document.getElementById('kb-direct-box').style.display = 'none';
-    ['kb-d-name', 'kb-d-abv', 'kb-d-vol', 'kb-d-cost', 'kb-d-full', 'kb-d-empty', 'kb-weight', 'kb-m-nom', 'kb-m-cost', 'kb-m-full', 'kb-m-empty'].forEach(function (id) { var el = document.getElementById(id); if (el) el.value = ''; });
+    ['kb-d-name', 'kb-d-abv', 'kb-d-vol', 'kb-d-cost', 'kb-d-full', 'kb-d-empty', 'kb-weight', 'kb-m-nom', 'kb-m-cost', 'kb-m-full', 'kb-m-empty', 'kb-location'].forEach(function (id) { var el = document.getElementById(id); if (el) el.value = ''; });
     var mvolEl = document.getElementById('kb-m-vol'); if (mvolEl) mvolEl.value = '750';
     var mres = document.getElementById('kb-m-results'); if (mres) { mres.style.display = 'none'; mres.innerHTML = ''; }
     var msel = document.getElementById('kb-m-selected'); if (msel) msel.innerHTML = 'ボトル未選択';
     var priceEl = document.getElementById('kb-price'); priceEl.value = ''; priceEl.dataset.auto = '1';
-    setErr('');
+    setErr(preErr);
     document.getElementById('kb-owner-search').value = '';
     document.getElementById('kb-owner-results').style.display = 'none';
     renderVisitOwnerButtons();
@@ -402,16 +442,22 @@ window.KB = (function () {
 
   async function doPurchase() {
     setErr('');
-    var payerId = document.getElementById('kb-payer').value;
-    if (!payerId) { setErr('支払者を選択してください'); return; }
-    var payer = (_ctx.visits || []).find(function (v) { return v.id === payerId; });
+    var charged = chargedOwners();
+    if (!charged.length) { setErr('購入者（課金する来場者）を1人以上選択してください'); return; }
+    var ownerIds = _owners.map(function (o) { return o.memberId; }).filter(Boolean);
+    if (!ownerIds.length) { setErr('オーナーになる会員を1人以上選択してください'); return; }
     var info = currentBottleInfo();
     if (!info) { setErr(_mode === 'stock' ? 'ボトルを選択してください' : (_mode === 'master' ? 'NOM検索してボトルを選択してください' : 'ボトル名を入力してください')); return; }
     var price = num(document.getElementById('kb-price').value);
     if (price == null || price < 0) { setErr('販売価格を入力してください'); return; }
-    if (!_owners.length) { setErr('オーナーを1人以上選択してください'); return; }
+    price = Math.round(price);
+    var paid = charged.filter(function (o) { var v = (_ctx.visits || []).find(function (x) { return x.id === o.visitId; }); return v && v.paid; });
+    if (paid.length && !window.confirm(paid.map(function (o) { return o.name; }).join('、') + ' は会計済です。\nこの購入分は別途お会計が必要になります。続けますか？')) return;
     var weight = num(document.getElementById('kb-weight').value);
     var remaining = remainingFromWeight({ abv: info.abv, volume: info.volume, emptyWeight: info.emptyWeight }, weight);
+    // 在庫ボトルで重量未入力なら、記録済みの残量を引き継ぐ
+    if (weight == null && _mode === 'stock' && info.src && num(info.src.remaining) != null) remaining = num(info.src.remaining);
+    var location = (document.getElementById('kb-location').value || '').trim() || info.location || null;
 
     var btn = document.getElementById('kb-confirm'); btn.disabled = true;
     try {
@@ -420,7 +466,6 @@ window.KB = (function () {
       var orderTime = _ctx.orderTime || nowTime();
       var staffUid = _ctx.staffUid || (firebase.auth().currentUser && firebase.auth().currentUser.uid) || null;
       var keepRef = _db.collection('keepBottles').doc();
-      var ownerIds = _owners.map(function (o) { return o.id; });
 
       // マスタ(NOM)選択モード: 選んだボトルマスタから bottleData を新規作成し、それを source にする
       var newBdData = null;
@@ -447,7 +492,7 @@ window.KB = (function () {
         volume: info.volume != null ? info.volume : null, emptyWeight: info.emptyWeight != null ? info.emptyWeight : null,
         remaining: remaining, lastWeight: weight,
         purchasePrice: price, userMemberIds: ownerIds,
-        status: 'active', location: info.location || null, note: null,
+        status: 'active', location: location, note: null,
         sourceBottleDataId: info.sourceId || null, purchaseDate: nowDate(), createdAt: FV().serverTimestamp()
       };
 
@@ -461,22 +506,26 @@ window.KB = (function () {
         memberId: ownerIds[0] || null, weight: weight, remainingMl: remaining, amount: price,
         note: '購入登録（' + (newBdData ? 'マスタ作成' : (info.sourceId ? '在庫' : '直接登録')) + '）', staffUid: staffUid, createdAt: FV().serverTimestamp()
       });
-      await batch.commit();
+
+      // 購入者それぞれの来店へ、均等割りした購入注文を差し込む（ボトル登録と同一バッチで確定）
+      var shares = splitPrice(price, charged.length);
+      var lineName = purchaseLineName(info.name, charged.length);
+      var bid = await nextBatchId(useDate);
+      var entries = [];
+      for (var i = 0; i < charged.length; i++) {
+        entries.push({
+          orderTime: orderTime, customerId: charged[i].memberId || null, visitKey: charged[i].visitId,
+          orderGroupId: await nextOrderGroupId(charged[i].visitId), batchId: bid, itemSeq: 1,
+          productCode: keepRef.id, productName: lineName, productType: 'keep',
+          qty: 1, unit: '本', unitPrice: shares[i],
+          blindId: 0, blindMarkId: null, served: 1, keepBottleId: keepRef.id, kbPurchase: true
+        });
+      }
+      await injectOrders(useDate, entries, batch);
       if (window.writeJournal) { try { window.writeJournal('create', 'keepBottles', keepRef.id, null, keepData); } catch (e) { } }
 
-      // 支払者の来店へ購入注文(定価)を差し込む
-      var ogid = await nextOrderGroupId(payer.id);
-      var bid = await nextBatchId(useDate);
-      await injectOrders(useDate, [{
-        orderTime: orderTime, customerId: payer.memberId || null, visitKey: payer.id,
-        orderGroupId: ogid, batchId: bid, itemSeq: 1,
-        productCode: keepRef.id, productName: info.name + '（キープ購入）', productType: 'keep',
-        qty: 1, unit: '本', unitPrice: price,
-        blindId: 0, blindMarkId: null, served: 1, keepBottleId: keepRef.id, kbPurchase: true
-      }]);
-
       close();
-      if (typeof _ctx.onDone === 'function') _ctx.onDone({ keepBottleId: keepRef.id });
+      if (typeof _ctx.onDone === 'function') _ctx.onDone({ keepBottleId: keepRef.id, keepData: keepData });
     } catch (e) {
       setErr('登録失敗: ' + (e && e.message ? e.message : e));
     } finally {
@@ -791,7 +840,7 @@ window.KB = (function () {
         var o = d.data();
         if (o.orderDate !== bizDate || o.served === 0) return;
         if (o.productType !== 'keep') return;
-        if (o.kbSettle) return; // 精算注文は除外（申告のみ集計）
+        if (o.kbSettle || o.kbPurchase) return; // 精算注文・購入代金の行は除外（飲用の申告のみ集計）
         var vk = o.visitKey; if (!vk) return;
         declared[vk] = (declared[vk] || 0) + (Number(o.qty) || 0);
       });

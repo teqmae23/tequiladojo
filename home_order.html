@@ -11,7 +11,7 @@
 <script src="/bottle-weight.js?v=20260724"></script>
 <script>window.JOURNAL_PAGE='home_order';</script>
 <script src="/journal.js?v=20260706"></script>
-<script src="/keepbottle.js?v=20260912a"></script>
+<script src="/keepbottle.js?v=20261230a"></script>
 <script src="/admin-notify.js?v=20260929"></script>
 <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-auth-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-functions-compat.js"></script>
@@ -1909,20 +1909,35 @@ function addSetToCart(setId){
 }
 
 // ── キープボトル購入（keepbottle.js の独立処理を呼ぶ。通常注文フローは非改変） ──
-function openKbPurchase(){
+// 注文画面で選択中の来場者を購入者として渡す。過去/閉店セッションの来場にも、その営業日で登録する。
+function openKbPurchase(opts){
   if(!window.KB){ showToast('キープボトル機能を読み込めませんでした','error'); return; }
-  const visits=(allVisits||[]).filter(v=>!v.checkoutTime&&!v.isStaff).map(v=>{
+  const v0=flow.visits[0]||null;
+  const isHist=!!v0&&(isPastDateVisit(v0)||_sessionAddMode);
+  const useDate=isHist?(v0.visitDate||(v0.id||'').slice(0,6)):currentBizDate();
+  const isSel=v=>flow.visits.some(x=>x.id===v.id);
+  const cand=(allVisits||[]).filter(v=>isSel(v)||(!v.isStaff&&(isHist?(v.visitDate||(v.id||'').slice(0,6))===useDate:!v.checkoutTime)));
+  const visits=cand.map(v=>{
     const m=v.memberId&&allMembers[v.memberId];
-    return {id:v.id,memberId:v.memberId||null,name:(m?(m.nickname||m.name):('ゲスト（'+v.id+'）'))};
+    return {id:v.id,memberId:v.memberId||null,name:(m?(m.nickname||m.name):('ゲスト（'+v.id+'）')),paid:!isHist&&!!v.checkoutPayTime};
   });
-  const members=Object.keys(allMembers).map(id=>Object.assign({id},allMembers[id]));
-  const useDate=(typeof currentBizDate==='function')?currentBizDate():undefined;
-  const orderTime=AuthRole.nowBusinessTime(currentSessionBT&&currentSessionBT.openTime);
+  const members=Object.keys(allMembers).map(id=>Object.assign({},allMembers[id],{id}));
+  const vt=isHist?String(v0.visitTime||'').replace(/[^0-9]/g,''):'';
+  const orderTime=vt.length>=4?(vt+'00').slice(0,6):AuthRole.nowBusinessTime(currentSessionBT&&currentSessionBT.openTime);
   KB.openPurchase({
-    useDate,orderTime,
+    useDate,orderTime,mode:opts&&opts.mode,
     staffUid:(firebase.auth().currentUser&&firebase.auth().currentUser.uid)||null,
     visits,members,stockBottles:stockBottlesData,
-    onDone:function(){ loadTodayData().then(function(){ renderOrderList(); showToast('キープボトルを購入登録しました','info'); }); }
+    selectedVisitIds:flow.visits.map(v=>v.id),
+    onDone:function(r){
+      if(r&&r.keepData){
+        stockBottlesData=stockBottlesData.filter(b=>b.id!==r.keepData.sourceBottleDataId);
+        keepBottlesData.push(Object.assign({id:r.keepBottleId},r.keepData));
+      }
+      showToast('キープボトルを購入登録しました','info');
+      // セッション追加モード中に再読込すると対象セッションの情報が現在のものに戻ってしまうため行わない
+      if(!_sessionAddMode) loadTodayData().then(function(){ renderOrderList(); });
+    }
   });
 }
 
@@ -2332,18 +2347,20 @@ function saveCartQty(idx,val){
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 //  ボトルキープ（利用 / 購入 / 終了）
 // ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-let _keepView='menu', _keepUseTarget=null, _keepBuyUsers=[];
+let _keepView='menu', _keepUseTarget=null;
 function _keepName(k){return k.bottleEs||k.bottleJa||k.bottleEsBase||k.bottleJaBase||k.name||'(無名)';}
 function _memberLabel(id){const m=allMembers[id];return m?(m.nickname||m.name||m.displayId||id):id;}
-function _memberDispId(id){const m=allMembers[id];return m?(m.displayId||id):id;}
-function _memberByDisplay(q){for(const id in allMembers){const m=allMembers[id];if(String(m.displayId==null?'':m.displayId)===q||id===q)return Object.assign({id},m);}return null;}
 function _visitMemberIds(){return flow.visits.map(v=>v.memberId).filter(Boolean);}
 function _keepDate(){return (currentSessionBT&&AuthRole.businessDate(currentSessionBT.openTime,currentSessionBT.openDate))||todayStr;}
 function _keepTime(){return AuthRole.nowBusinessTime(currentSessionBT&&currentSessionBT.openTime);}
 
 function openKeepFlow(){_keepView='menu';_keepUseTarget=null;renderKeepModal();document.getElementById('keep-modal-overlay').classList.add('open');}
 function closeKeepModal(){document.getElementById('keep-modal-overlay').classList.remove('open');}
-function keepGoView(v){_keepView=v;_keepUseTarget=null;if(v==='buy'){_keepBuyUsers=_visitMemberIds().slice();}renderKeepModal();}
+function keepGoView(v){
+  // 購入は keepbottle.js の購入画面に一本化（購入者＝オーナー、均等割り課金）
+  if(v==='buy'){closeKeepModal();openKbPurchase({mode:'stock'});return;}
+  _keepView=v;_keepUseTarget=null;renderKeepModal();
+}
 function keepBackMenu(){_keepView='menu';_keepUseTarget=null;renderKeepModal();}
 
 function renderKeepModal(){
@@ -2399,33 +2416,6 @@ function renderKeepModal(){
         <label style="display:flex;align-items:center;gap:8px;padding:8px 10px;border:1px solid var(--border2);border-radius:var(--r);margin-bottom:6px;font-size:13px"><input type="radio" name="keep-meas-choice" value="now" checked> 今回値を採用（測定した重量で更新）</label>
         <label style="display:flex;align-items:center;gap:8px;padding:8px 10px;border:1px solid var(--border2);border-radius:var(--r);font-size:13px"><input type="radio" name="keep-meas-choice" value="prev"${prevW==null?' disabled':''}> 前回値のまま（${prevW!=null?prevW+'g':'記録なし'}）</label></div>
       <button class="btn bp btn-full" style="margin-top:8px;padding:13px" onclick="confirmUseKeep()">この内容で利用開始（¥0でカート追加）</button>`;
-    return;
-  }
-  // ── 購入 ──
-  if(_keepView==='buy'){
-    title.textContent='🆕 キープ購入';
-    if(!stockBottlesData.length){
-      body.innerHTML=backBtn+'<div style="text-align:center;color:var(--ink3);padding:30px 10px;font-size:13px">在庫（status=stock）のボトルがありません。<br>ボトルデータ管理で在庫ボトルを登録してください。</div>';
-      return;
-    }
-    const opts=stockBottlesData.map(b=>`<option value="${esc(b.id)}">${esc(_keepName(b))} (${esc(b.id)}) / 残${b.remaining!=null?b.remaining:(b.volume||0)}ml</option>`).join('');
-    body.innerHTML=backBtn+`
-      <div style="margin-bottom:11px"><label class="keep-fl">在庫ボトル<span style="color:var(--red)">*</span></label>
-        <select class="keep-fi" id="keep-buy-stock" onchange="keepBuyStockChange()"><option value="">在庫ボトルを選択…</option>${opts}</select></div>
-      <div style="display:flex;gap:10px;margin-bottom:11px">
-        <div style="flex:1"><label class="keep-fl">販売価格（円）<span style="color:var(--red)">*</span></label><input class="keep-fi" id="keep-buy-price" type="number" min="0" placeholder="手入力" style="font-family:var(--mono)"></div>
-        <div style="flex:1"><label class="keep-fl">保管場所</label><input class="keep-fi" id="keep-buy-location" placeholder="例: キープ棚A-3"></div>
-      </div>
-      <div style="display:flex;gap:10px;margin-bottom:6px">
-        <div style="flex:1"><label class="keep-fl">初回重量（g・任意）</label><input class="keep-fi" id="keep-buy-weight" type="number" min="0" placeholder="測定値" style="font-family:var(--mono)" oninput="keepBuyCalc()"></div>
-        <div style="flex:1"><label class="keep-fl">残量（ml）</label><input class="keep-fi" id="keep-buy-remain" type="number" min="0" style="font-family:var(--mono)"></div>
-      </div>
-      <div id="keep-buy-note" style="font-size:11px;color:var(--ink3);min-height:15px;margin-bottom:10px"></div>
-      <div style="margin-bottom:10px"><label class="keep-fl">利用者会員</label>
-        <div id="keep-buy-users" style="display:flex;flex-wrap:wrap;gap:5px;margin-bottom:6px"></div>
-        <div style="display:flex;gap:6px"><input class="keep-fi" id="keep-buy-userinput" placeholder="会員番号を入力" style="flex:1" onkeydown="if(event.key==='Enter'){event.preventDefault();keepBuyAddUser();}"><button class="btn bs" onclick="keepBuyAddUser()">追加</button></div></div>
-      <button class="btn bt btn-full" style="margin-top:8px;padding:13px" onclick="buyKeep()">この内容で購入（会計に追加）</button>`;
-    keepBuyRenderUsers();
     return;
   }
   // ── 終了 ──
@@ -2493,86 +2483,6 @@ async function confirmUseKeep(){
   document.getElementById('btn-to-step2').disabled=false;
   closeKeepModal();
   showToast('キープ利用をカートに追加しました（¥0）','info');
-}
-
-// ── 購入 ──
-function _keepStockById(id){return stockBottlesData.find(b=>b.id===id);}
-function keepBuyStockChange(){
-  const b=_keepStockById((document.getElementById('keep-buy-stock')||{}).value);
-  const rem=document.getElementById('keep-buy-remain');
-  if(b&&rem)rem.value=(b.remaining!=null?b.remaining:(b.volume||0));
-  keepBuyCalc();
-}
-function keepBuyCalc(){
-  const b=_keepStockById((document.getElementById('keep-buy-stock')||{}).value);
-  const w=parseFloat((document.getElementById('keep-buy-weight')||{}).value)||0;
-  const note=document.getElementById('keep-buy-note');
-  const rem=document.getElementById('keep-buy-remain');
-  if(b&&w>0&&b.emptyWeight!=null){
-    const ml=BottleWeight.remainingMl(w,b.emptyWeight,b.abv||0);
-    if(rem)rem.value=ml;
-    if(note)note.textContent='重量から残量を算出: '+ml+'ml（空瓶'+b.emptyWeight+'g・'+(b.abv||0)+'%）';
-  }else if(w>0){
-    if(note)note.textContent='※ 在庫ボトルに空瓶重量が未登録のため、残量mlは手入力してください。';
-  }else if(note){note.textContent='';}
-}
-function keepBuyRenderUsers(){
-  const box=document.getElementById('keep-buy-users');if(!box)return;
-  box.innerHTML=_keepBuyUsers.length?_keepBuyUsers.map((u,i)=>`<span class="keep-chip" style="display:inline-flex;align-items:center;gap:5px;font-size:12px;padding:3px 9px">${esc(_memberLabel(u))} <span style="color:var(--ink3);font-size:10px">${esc(_memberDispId(u))}</span> <button style="background:none;border:none;color:var(--red);font-size:14px;line-height:1;padding:0;cursor:pointer" onclick="keepBuyRemoveUser(${i})">×</button></span>`).join(''):'<span style="font-size:11px;color:var(--ink3)">未登録</span>';
-}
-function keepBuyAddUser(){
-  const inp=document.getElementById('keep-buy-userinput');if(!inp)return;
-  const q=(inp.value||'').trim();if(!q)return;
-  const m=_memberByDisplay(q);
-  if(!m){showToast('該当する会員が見つかりません: '+q,'error');return;}
-  if(_keepBuyUsers.indexOf(m.id)>=0){inp.value='';return;}
-  _keepBuyUsers.push(m.id);inp.value='';keepBuyRenderUsers();
-}
-function keepBuyRemoveUser(i){_keepBuyUsers.splice(i,1);keepBuyRenderUsers();}
-async function buyKeep(){
-  const b=_keepStockById((document.getElementById('keep-buy-stock')||{}).value);
-  if(!b){showToast('在庫ボトルを選択してください','error');return;}
-  const priceStr=(document.getElementById('keep-buy-price')||{}).value;
-  const price=parseInt(priceStr);
-  if(priceStr===''||!(price>=0)){showToast('販売価格を入力してください','error');return;}
-  const weightStr=(document.getElementById('keep-buy-weight')||{}).value;
-  const weight=weightStr!==''?(parseInt(weightStr)||0):null;
-  const remainStr=(document.getElementById('keep-buy-remain')||{}).value;
-  const remain=remainStr!==''?(parseInt(remainStr)||0):(b.remaining!=null?b.remaining:(b.volume||0));
-  const location=((document.getElementById('keep-buy-location')||{}).value||'').trim();
-  const FV=firebase.firestore.FieldValue;
-  const uid=(auth.currentUser&&auth.currentUser.uid)||null;
-  const keepRef=db.collection('keepBottles').doc();
-  const keepData={
-    bottleId:b.bottleId||(b.id||'').slice(0,12),
-    bottleEs:b.bottleEs||b.bottleEsBase||null,bottleJa:b.bottleJa||b.bottleJaBase||null,
-    classId:b.classId||null,abv:b.abv!=null?b.abv:null,volume:b.volume!=null?b.volume:null,
-    emptyWeight:b.emptyWeight!=null?b.emptyWeight:null,
-    remaining:remain,lastWeight:weight,
-    purchasePrice:price,userMemberIds:_keepBuyUsers.slice(),
-    status:'active',location:location||null,note:null,
-    sourceBottleDataId:b.id,purchaseDate:_keepDate(),createdAt:FV.serverTimestamp()
-  };
-  try{
-    const batch=db.batch();
-    batch.set(keepRef,keepData);
-    batch.update(db.collection('bottleData').doc(b.id),{status:'ended',visibility:'1'});
-    batch.set(db.collection('keepBottleLog').doc(),{
-      keepBottleId:keepRef.id,type:'purchase',date:_keepDate(),time:_keepTime(),
-      memberId:_keepBuyUsers[0]||null,weight:weight,remainingMl:remain,amount:price,
-      note:'注文画面から購入',staffUid:uid,createdAt:FV.serverTimestamp()
-    });
-    await batch.commit();
-  }catch(e){showToast('キープ購入に失敗しました: '+e.message,'error');return;}
-  // メモリ更新: 在庫から除外し、キープへ追加
-  stockBottlesData=stockBottlesData.filter(x=>x.id!==b.id);
-  keepBottlesData.push(Object.assign({id:keepRef.id},keepData));
-  // 会計へ課金行を追加
-  flow.cart.push({productId:keepRef.id,productName:'🍾 '+_keepName(b)+' ボトル購入',productType:'keepbuy',qty:1,unit:'本',unitPrice:price,blindMarkId:null,keepBottleId:keepRef.id});
-  renderCart();
-  document.getElementById('btn-to-step2').disabled=false;
-  closeKeepModal();
-  showToast('キープ購入を会計に追加しました（¥'+price.toLocaleString()+'）','info');
 }
 
 // ── 終了 ──
